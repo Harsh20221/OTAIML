@@ -13,8 +13,10 @@ class LocationManager: NSObject, ObservableObject {
 
     private let clManager = CLLocationManager()
 
-    @Published var speed: Double = 0.0          // m/s from GPS
-    @Published var heading: Double = 0.0        // magnetic heading, degrees 0–360
+    @Published var speed:       Double = 0.0    // m/s from GPS
+    @Published var heading:     Double = 0.0    // magnetic heading, degrees 0–360
+    @Published var latitude:    Double = 0.0    // decimal degrees
+    @Published var longitude:   Double = 0.0    // decimal degrees
     @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
     @Published var isHeadingAvailable: Bool = false
     /// True once GPS provides a speed reading with a valid accuracy estimate.
@@ -70,10 +72,16 @@ extension LocationManager: CLLocationManagerDelegate {
     func locationManager(_ manager: CLLocationManager,
                          didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
-        let hasFix = loc.horizontalAccuracy >= 0
-        let valid  = hasFix && loc.speed >= 0
-        speed        = valid ? loc.speed : 0.0
-        isSpeedValid = valid
+        let hasFix   = loc.horizontalAccuracy >= 0   // any position fix (cell/Wi-Fi/GPS)
+        // speedAccuracy may stay -1 indoors even when we have a position fix.
+        // Show the readout (0 km/h) whenever CoreLocation has any fix.
+        let hasSpeed = hasFix && loc.speedAccuracy >= 0
+        speed        = hasSpeed ? max(0, loc.speed) : 0.0
+        isSpeedValid = hasFix   // gates UI display; 0 shown when stationary or no speed data
+        if hasFix {
+            latitude  = loc.coordinate.latitude
+            longitude = loc.coordinate.longitude
+        }
     }
 
     func locationManager(_ manager: CLLocationManager,

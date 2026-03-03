@@ -16,37 +16,50 @@ struct ContentView: View {
 
     @StateObject private var locationManager = LocationManager()
     @StateObject private var bleManager      = BLEManager()
+    @StateObject private var lidarManager    = LiDARManager()
     @Environment(\.scenePhase) private var scenePhase
 
-    /// Simulation mode lets you test BLE sharing without needing a GPS fix
-    @State private var simMode    = false
-    @State private var simSpeed   = 40.0    // km/h
-    @State private var simHeading = 90.0    // degrees
+    @State private var simMode       = false
+    @State private var simSpeed      = 40.0    // km/h
+    @State private var simHeading    = 90.0    // degrees
+    /// Simulated visibility in metres (1 = very dense fog … 100 = clear)
+    @State private var simVisibility = 100.0
 
-    private var displaySpeedKmh: Double  { simMode ? simSpeed   : locationManager.speedKmh }
-    private var displayHeading:  Double  { simMode ? simHeading : locationManager.heading  }
+    private var displaySpeedKmh: Double { simMode ? simSpeed   : locationManager.speedKmh }
+    private var displayHeading:  Double { simMode ? simHeading : locationManager.heading  }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
 
-                    // ── BLE status row ──────────────────────────────────
                     BLEStatusRow(bleManager: bleManager)
 
-                    // ── My speed + heading ─────────────────────────────
                     MyStatusCard(
                         speedKmh:        displaySpeedKmh,
                         heading:         displayHeading,
                         isSpeedValid:    simMode || locationManager.isSpeedValid,
+                        fogLevel:        simMode ? FogLevel.from(visibility: Float(simVisibility))
+                                                  : lidarManager.fogLevel,
+                        visibilityRange: simMode ? simVisibility
+                                                  : lidarManager.visibilityRange,
+                        lidarAvailable:  lidarManager.isAvailable,
+                        lidarVis:        lidarManager.lidarVisibility,
+                        cameraVis:       lidarManager.cameraVisibility,
+                        wLidar:          lidarManager.wLidar,
+                        wCamera:         lidarManager.wCamera,
                         simMode:         $simMode,
                         simSpeed:        $simSpeed,
                         simHeading:      $simHeading,
+                        simVisibility:   $simVisibility,
                         locationManager: locationManager
                     )
 
-                    // ── Nearby devices ─────────────────────────────────
-                    NearbyDevicesSection(peers: bleManager.peers)
+                    NearbyDevicesSection(
+                        peers:  bleManager.peers,
+                        myLat:  locationManager.latitude,
+                        myLon:  locationManager.longitude
+                    )
                 }
                 .padding()
             }
@@ -54,24 +67,31 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.large)
         }
         .onAppear { locationManager.requestPermission() }
-        // Restart location + heading every time app comes to foreground
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active { locationManager.startUpdating() }
+            if newPhase == .active {
+                locationManager.startUpdating()
+                lidarManager.startSession()
+            }
         }
-        // Push to BLE immediately on every sensor value change.
-        // BLEManager also has its own internal 5 Hz timer that keeps
-        // the stream alive independently of SwiftUI's render cycle.
-        .onReceive(locationManager.$heading) { _ in if !simMode { pushToBLE() } }
-        .onReceive(locationManager.$speed)   { _ in if !simMode { pushToBLE() } }
-        .onChange(of: simMode)    { _, _ in pushToBLE() }
-        .onChange(of: simSpeed)   { _, _ in if simMode { pushToBLE() } }
-        .onChange(of: simHeading) { _, _ in if simMode { pushToBLE() } }
+        // Immediate BLE push on any sensor change
+        .onReceive(locationManager.$heading)         { _ in if !simMode { pushToBLE() } }
+        .onReceive(locationManager.$speed)           { _ in if !simMode { pushToBLE() } }
+        .onReceive(lidarManager.$visibilityRange)    { _ in pushToBLE() }
+        .onChange(of: simMode)       { _, _ in pushToBLE() }
+        .onChange(of: simSpeed)      { _, _ in if simMode { pushToBLE() } }
+        .onChange(of: simHeading)    { _, _ in if simMode { pushToBLE() } }
+        .onChange(of: simVisibility) { _, _ in if simMode { pushToBLE() } }
     }
 
     private func pushToBLE() {
-        let v = simMode ? Float(simSpeed / 3.6) : Float(locationManager.speed)
-        let h = simMode ? Float(simHeading)     : Float(locationManager.heading)
-        bleManager.updateMyData(velocity: v, heading: h)
+        let v   = simMode ? Float(simSpeed / 3.6) : Float(locationManager.speed)
+        let h   = simMode ? Float(simHeading)     : Float(locationManager.heading)
+        // In sim mode use the manual fog slider; otherwise use fused sensor output
+        let vis = simMode ? Float(simVisibility) : Float(lidarManager.visibilityRange)
+        let lat = Float(locationManager.latitude)
+        let lon = Float(locationManager.longitude)
+        bleManager.updateMyData(velocity: v, heading: h,
+                                visibility: vis, latitude: lat, longitude: lon)
     }
 }
 
@@ -82,10 +102,10 @@ struct BLEStatusRow: View {
 
     private var btLabel: (text: String, color: Color) {
         switch bleManager.centralState {
-        case .poweredOn:    return ("BT On",   .green)
-        case .poweredOff:   return ("BT Off",  .red)
+        case .poweredOn:    return ("BT On",     .green)
+        case .poweredOff:   return ("BT Off",    .red)
         case .unauthorized: return ("BT Denied", .red)
-        default:            return ("BT …",    .orange)
+        default:            return ("BT …",      .orange)
         }
     }
 
@@ -95,10 +115,8 @@ struct BLEStatusRow: View {
             StatusPill(dot: bleManager.isScanning,    label: "Scanning",     activeColor: .blue)
             Spacer()
             HStack(spacing: 4) {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .font(.caption)
-                Text(btLabel.text)
-                    .font(.caption.bold())
+                Image(systemName: "antenna.radiowaves.left.and.right").font(.caption)
+                Text(btLabel.text).font(.caption.bold())
             }
             .foregroundStyle(btLabel.color)
         }
@@ -110,17 +128,13 @@ struct BLEStatusRow: View {
 }
 
 struct StatusPill: View {
-    let dot: Bool
-    let label: String
-    let activeColor: Color
-
+    let dot: Bool; let label: String; let activeColor: Color
     var body: some View {
         HStack(spacing: 5) {
             Circle()
                 .fill(dot ? activeColor : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
-            Text(label)
-                .font(.caption.bold())
+            Text(label).font(.caption.bold())
                 .foregroundStyle(dot ? activeColor : .secondary)
         }
     }
@@ -129,12 +143,20 @@ struct StatusPill: View {
 // MARK: - My Status Card
 
 struct MyStatusCard: View {
-    let speedKmh:     Double
-    let heading:      Double
-    let isSpeedValid: Bool
-    @Binding var simMode:    Bool
-    @Binding var simSpeed:   Double
-    @Binding var simHeading: Double
+    let speedKmh:        Double
+    let heading:         Double
+    let isSpeedValid:    Bool
+    let fogLevel:        FogLevel
+    let visibilityRange: Double
+    let lidarAvailable:  Bool
+    let lidarVis:        Double
+    let cameraVis:       Double
+    let wLidar:          Double
+    let wCamera:         Double
+    @Binding var simMode:       Bool
+    @Binding var simSpeed:      Double
+    @Binding var simHeading:    Double
+    @Binding var simVisibility: Double
     @ObservedObject var locationManager: LocationManager
 
     var body: some View {
@@ -142,25 +164,21 @@ struct MyStatusCard: View {
 
             // Header
             HStack {
-                Label("My Status", systemImage: "person.wave.2.fill")
-                    .font(.headline)
+                Label("My Status", systemImage: "person.wave.2.fill").font(.headline)
                 Spacer()
                 Toggle("Simulate", isOn: $simMode)
-                    .font(.caption)
-                    .toggleStyle(.button)
-                    .controlSize(.mini)
-                    .tint(.purple)
+                    .font(.caption).toggleStyle(.button).controlSize(.mini).tint(.purple)
             }
 
-            // Metric tiles
+            // Speed + Heading tiles
             HStack(spacing: 12) {
                 MetricTile(
-                    icon:     "speedometer",
-                    label:    "VELOCITY",
-                    value:    isSpeedValid ? String(format: "%.1f", speedKmh) : "--",
-                    unit:     isSpeedValid ? "km/h" : "Searching GPS…",
-                    color:    isSpeedValid ? .blue : .secondary,
-                    dimmed:   !isSpeedValid
+                    icon:   "speedometer",
+                    label:  "VELOCITY",
+                    value:  isSpeedValid ? String(format: "%.1f", speedKmh) : "--",
+                    unit:   isSpeedValid ? "km/h" : "Searching GPS…",
+                    color:  isSpeedValid ? .blue : .secondary,
+                    dimmed: !isSpeedValid
                 )
                 MetricTile(
                     icon:     "location.north.fill",
@@ -172,30 +190,63 @@ struct MyStatusCard: View {
                 )
             }
 
+            // LiDAR Fog Gauge
+            FogGaugeTile(fogLevel: fogLevel,
+                         visibilityRange: visibilityRange,
+                         isAvailable: lidarAvailable,
+                         lidarVis: lidarVis,
+                         cameraVis: cameraVis,
+                         wLidar: wLidar,
+                         wCamera: wCamera)
+
             // Simulation sliders
             if simMode {
                 Divider()
                 VStack(spacing: 12) {
-                    SliderRow(
-                        label: "Speed",
-                        formatted: String(format: "%.0f km/h", simSpeed),
-                        value: $simSpeed,
-                        range: 0...200,
-                        color: .blue
-                    )
-                    SliderRow(
-                        label: "Heading",
-                        formatted: String(format: "%.0f° (\(compassLabel(simHeading)))", simHeading),
-                        value: $simHeading,
-                        range: 0...359,
-                        color: .orange
-                    )
+                    SliderRow(label: "Speed",
+                              formatted: String(format: "%.0f km/h", simSpeed),
+                              value: $simSpeed, range: 0...200, color: .blue)
+                    SliderRow(label: "Heading",
+                              formatted: String(format: "%.0f° (\(compassLabel(simHeading)))",
+                                                simHeading),
+                              value: $simHeading, range: 0...359, color: .orange)
+                    // Fog preset picker
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Fog Level").font(.caption.bold()).foregroundStyle(.secondary)
+                            Spacer()
+                            let fl = FogLevel.from(visibility: Float(simVisibility))
+                            Label(fl.label, systemImage: fl.sfSymbol)
+                                .font(.caption.bold())
+                                .foregroundStyle(fl.color)
+                        }
+                        // Quick preset buttons
+                        HStack(spacing: 6) {
+                            ForEach(FogPreset.allCases) { preset in
+                                Button {
+                                    withAnimation { simVisibility = preset.visibility }
+                                } label: {
+                                    Text(preset.label)
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 8).padding(.vertical, 4)
+                                        .background(preset.color.opacity(
+                                            abs(simVisibility - preset.visibility) < 5 ? 0.25 : 0.08))
+                                        .foregroundStyle(preset.color)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        Slider(value: $simVisibility, in: 1...100, step: 1)
+                            .tint(FogLevel.from(visibility: Float(simVisibility)).color)
+                    }
                 }
             }
 
             // Location permission warning
-            if !simMode && locationManager.authorizationStatus != .authorizedWhenInUse
-                       && locationManager.authorizationStatus != .authorizedAlways {
+            if !simMode
+               && locationManager.authorizationStatus != .authorizedWhenInUse
+               && locationManager.authorizationStatus != .authorizedAlways {
                 Button { locationManager.requestPermission() } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "location.slash.fill")
@@ -204,8 +255,7 @@ struct MyStatusCard: View {
                              : "Tap to allow location access")
                             .font(.caption)
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2)
+                        Image(systemName: "chevron.right").font(.caption2)
                     }
                     .foregroundStyle(.orange)
                     .padding(10)
@@ -221,12 +271,149 @@ struct MyStatusCard: View {
     }
 }
 
+// MARK: - Fog Gauge Tile
+
+struct FogGaugeTile: View {
+    let fogLevel:        FogLevel
+    let visibilityRange: Double
+    let isAvailable:     Bool
+    let lidarVis:        Double
+    let cameraVis:       Double
+    let wLidar:          Double
+    let wCamera:         Double
+
+    @State private var showBreakdown = false
+
+    private var visLabel: String {
+        guard visibilityRange >= 0 else { return "" }
+        if fogLevel == .clear {
+            return "≥ \(String(format: "%.0f", visibilityRange)) m visible"
+        }
+        return "~\(String(format: "%.0f", visibilityRange)) m est."
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // ── Main row ──────────────────────────────────────────────────
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) { showBreakdown.toggle() }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: fogLevel.sfSymbol)
+                        .font(.title2)
+                        .foregroundStyle(fogLevel.color)
+                        .frame(width: 36)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("FOG LEVEL  (Fused)")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                        Text(fogLevel.label)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(fogLevel.color)
+                            .contentTransition(.interpolate)
+                            .animation(.easeInOut(duration: 0.4), value: fogLevel)
+                    }
+                    Spacer()
+                    if !visLabel.isEmpty {
+                        Text(visLabel)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(fogLevel.color)
+                    } else if !isAvailable && cameraVis < 0 {
+                        Text("Sensors\nunavailable")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    Image(systemName: showBreakdown ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            // ── Sensor breakdown (expandable) ─────────────────────────────
+            if showBreakdown {
+                Divider().padding(.vertical, 8)
+                VStack(spacing: 6) {
+                    SensorWeightRow(
+                        icon:       "sensor.tag.radiowaves.forward.fill",
+                        label:      "LiDAR",
+                        visibility: lidarVis,
+                        weight:     wLidar,
+                        color:      .indigo,
+                        available:  isAvailable
+                    )
+                    SensorWeightRow(
+                        icon:       "camera.fill",
+                        label:      "Camera",
+                        visibility: cameraVis,
+                        weight:     wCamera,
+                        color:      .cyan,
+                        available:  true
+                    )
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text("ASA optimising weights in real-time")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(12)
+        .background(fogLevel == .unavailable
+                    ? Color(.systemBackground)
+                    : fogLevel.color.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(fogLevel.color.opacity(0.25), lineWidth: 1)
+        )
+    }
+}
+
+struct SensorWeightRow: View {
+    let icon:       String
+    let label:      String
+    let visibility: Double
+    let weight:     Double
+    let color:      Color
+    let available:  Bool
+
+    private var visText: String {
+        guard available && visibility >= 0 else { return "N/A" }
+        return visibility >= 100 ? "≥100 m" : "\(String(format: "%.0f", visibility)) m"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).font(.caption).foregroundStyle(color).frame(width: 16)
+            Text(label).font(.caption.bold()).foregroundStyle(.secondary).frame(width: 50, alignment: .leading)
+            // Weight bar
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3).fill(color.opacity(0.15))
+                        .frame(height: 6)
+                    RoundedRectangle(cornerRadius: 3).fill(color)
+                        .frame(width: geo.size.width * weight, height: 6)
+                        .animation(.easeInOut(duration: 0.4), value: weight)
+                }
+            }
+            .frame(height: 6)
+            Text(String(format: "%.0f%%", weight * 100))
+                .font(.caption2.monospacedDigit()).foregroundStyle(color).frame(width: 34, alignment: .trailing)
+            Text(visText)
+                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
+        }
+    }
+}
+
+// MARK: - Metric Tile
+
 struct MetricTile: View {
-    let icon:  String
-    let label: String
-    let value: String
-    let unit:  String
-    let color: Color
+    let icon: String; let label: String
+    let value: String; let unit: String; let color: Color
     var rotation: Double = 0
     var dimmed:   Bool   = false
 
@@ -237,22 +424,14 @@ struct MetricTile: View {
                     .foregroundStyle(dimmed ? AnyShapeStyle(.secondary) : AnyShapeStyle(color))
                     .rotationEffect(.degrees(rotation))
                     .animation(.easeInOut(duration: 0.4), value: rotation)
-                Text(label)
-                    .font(.caption2.bold())
-                    .foregroundStyle(.secondary)
+                Text(label).font(.caption2.bold()).foregroundStyle(.secondary)
             }
             Text(value)
                 .font(.system(size: 36, weight: .bold, design: .rounded))
                 .foregroundStyle(dimmed ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
             HStack(spacing: 4) {
-                if dimmed {
-                    ProgressView()
-                        .scaleEffect(0.6)
-                        .frame(width: 12, height: 12)
-                }
-                Text(unit)
-                    .font(.footnote.bold())
-                    .foregroundStyle(color)
+                if dimmed { ProgressView().scaleEffect(0.6).frame(width: 12, height: 12) }
+                Text(unit).font(.footnote.bold()).foregroundStyle(color)
             }
         }
         .padding(14)
@@ -263,11 +442,9 @@ struct MetricTile: View {
 }
 
 struct SliderRow: View {
-    let label:     String
-    let formatted: String
+    let label: String; let formatted: String
     @Binding var value: Double
-    let range:     ClosedRange<Double>
-    let color:     Color
+    let range: ClosedRange<Double>; let color: Color
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -285,6 +462,8 @@ struct SliderRow: View {
 
 struct NearbyDevicesSection: View {
     let peers: [PeerData]
+    let myLat: Double
+    let myLon: Double
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -306,7 +485,7 @@ struct NearbyDevicesSection: View {
                 EmptyPeersView()
             } else {
                 ForEach(peers) { peer in
-                    PeerRow(peer: peer)
+                    PeerRow(peer: peer, myLat: myLat, myLon: myLon)
                 }
             }
         }
@@ -316,16 +495,10 @@ struct NearbyDevicesSection: View {
 struct EmptyPeersView: View {
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 40))
-                .foregroundStyle(.secondary)
-            Text("No nearby devices")
-                .font(.subheadline.bold())
-                .foregroundStyle(.secondary)
+            Image(systemName: "wifi.exclamationmark").font(.system(size: 40)).foregroundStyle(.secondary)
+            Text("No nearby devices").font(.subheadline.bold()).foregroundStyle(.secondary)
             Text("Other devices running this app will appear here")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 36)
@@ -335,39 +508,56 @@ struct EmptyPeersView: View {
 }
 
 struct PeerRow: View {
-    let peer: PeerData
+    let peer:  PeerData
+    let myLat: Double
+    let myLon: Double
 
     var body: some View {
         HStack(spacing: 14) {
-            // Device avatar
+
+            // Avatar
             ZStack {
-                Circle()
-                    .fill(Color.blue.opacity(0.15))
-                    .frame(width: 46, height: 46)
-                Image(systemName: "iphone")
-                    .foregroundStyle(.blue)
-                    .font(.title3)
+                Circle().fill(Color.blue.opacity(0.15)).frame(width: 46, height: 46)
+                Image(systemName: "iphone").foregroundStyle(.blue).font(.title3)
             }
 
             // Data
-            VStack(alignment: .leading, spacing: 5) {
-                Text(peer.name)
-                    .font(.subheadline.bold())
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(peer.name).font(.subheadline.bold()).lineLimit(1)
+
+                // Row 1 — velocity + heading (always shown)
                 HStack(spacing: 14) {
                     Label(String(format: "%.1f km/h", peer.velocityKmh),
                           systemImage: "speedometer")
-                        .font(.caption)
-                        .foregroundStyle(.blue)
+                        .font(.caption).foregroundStyle(.blue)
                         .contentTransition(.numericText())
                         .animation(.easeInOut(duration: 0.2), value: peer.velocityKmh)
-                    Label(String(format: "%.0f° %@", peer.heading,
-                                 compassLabel(Double(peer.heading))),
+                    Label(String(format: "%.0f° %@",
+                                 peer.heading, compassLabel(Double(peer.heading))),
                           systemImage: "location.north.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                        .font(.caption).foregroundStyle(.orange)
                         .contentTransition(.numericText())
                         .animation(.easeInOut(duration: 0.2), value: peer.heading)
+                }
+
+                // Row 2 — distance + fog level (shown when available)
+                let dist = peer.distanceTo(lat: myLat, lon: myLon)
+                let hasFog = peer.visibility >= 0
+                if dist != nil || hasFog {
+                    HStack(spacing: 14) {
+                        if let d = dist {
+                            Label(formatDistance(d), systemImage: "arrow.left.and.right")
+                                .font(.caption).foregroundStyle(.teal)
+                                .contentTransition(.numericText())
+                                .animation(.easeInOut(duration: 0.3), value: d)
+                        }
+                        if hasFog {
+                            Label(peer.fogLevel.label,
+                                  systemImage: peer.fogLevel.sfSymbol)
+                                .font(.caption)
+                                .foregroundStyle(peer.fogLevel.color)
+                        }
+                    }
                 }
             }
 
@@ -376,9 +566,7 @@ struct PeerRow: View {
             // Live indicator
             VStack(alignment: .trailing, spacing: 3) {
                 Circle().fill(.green).frame(width: 8, height: 8)
-                Text(peer.timeAgo)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Text(peer.timeAgo).font(.caption2).foregroundStyle(.secondary)
             }
         }
         .padding(12)
@@ -389,12 +577,51 @@ struct PeerRow: View {
 
 // MARK: - Helpers
 
-/// Maps a degree value to an 8-point compass abbreviation.
 func compassLabel(_ degrees: Double) -> String {
     let dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
     let norm  = (degrees.truncatingRemainder(dividingBy: 360) + 360)
                     .truncatingRemainder(dividingBy: 360)
     return dirs[Int((norm + 22.5) / 45) % 8]
+}
+
+func formatDistance(_ metres: Double) -> String {
+    metres < 1000
+        ? String(format: "%.0f m", metres)
+        : String(format: "%.1f km", metres / 1000)
+}
+
+// MARK: - FogPreset (demo quick-select)
+
+enum FogPreset: String, CaseIterable, Identifiable {
+    case clear, light, moderate, dense, veryDense
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .clear:     return "Clear"
+        case .light:     return "Light"
+        case .moderate:  return "Mod"
+        case .dense:     return "Dense"
+        case .veryDense: return "V.Dense"
+        }
+    }
+    var visibility: Double {
+        switch self {
+        case .clear:     return 100.0
+        case .light:     return 22.0
+        case .moderate:  return 10.0
+        case .dense:     return 3.5
+        case .veryDense: return 1.0
+        }
+    }
+    var color: Color {
+        switch self {
+        case .clear:     return .green
+        case .light:     return .yellow
+        case .moderate:  return .orange
+        case .dense:     return .red
+        case .veryDense: return .purple
+        }
+    }
 }
 
 // MARK: - Preview

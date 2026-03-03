@@ -78,6 +78,7 @@ struct ContentView: View {
         // Immediate BLE push on any sensor change
         .onReceive(locationManager.$heading)         { _ in if !simMode { pushToBLE() } }
         .onReceive(locationManager.$speed)           { _ in if !simMode { pushToBLE() } }
+        .onReceive(locationManager.$latitude)        { _ in if !simMode { pushToBLE() } }
         .onReceive(lidarManager.$visibilityRange)    { _ in pushToBLE() }
         .onChange(of: simMode)       { _, _ in pushToBLE() }
         .onChange(of: simSpeed)      { _, _ in if simMode { pushToBLE() } }
@@ -90,8 +91,9 @@ struct ContentView: View {
         let h   = simMode ? Float(simHeading)     : Float(locationManager.heading)
         // In sim mode use the manual fog slider; otherwise use fused sensor output
         let vis = simMode ? Float(simVisibility) : Float(lidarManager.visibilityRange)
-        let lat = Float(locationManager.latitude)
-        let lon = Float(locationManager.longitude)
+        // Pass lat/lon as Double — no Float cast — preserves full GPS precision
+        let lat = locationManager.latitude
+        let lon = locationManager.longitude
         bleManager.updateMyData(velocity: v, heading: h,
                                 visibility: vis, latitude: lat, longitude: lon)
     }
@@ -558,8 +560,8 @@ struct PeerRow: View {
                                     .foregroundStyle(src == .gps ? .teal : .indigo)
                                     .contentTransition(.numericText())
                                     .animation(.easeInOut(duration: 0.3), value: d)
-                                // Source badge
-                                Text(src == .gps ? "GPS" : "BLE")
+                                // Source badge — shows GPS or raw signal strength in dBm
+                                Text(src == .gps ? "GPS" : "\(peer.rssi) dBm")
                                     .font(.system(size: 8, weight: .bold))
                                     .padding(.horizontal, 4).padding(.vertical, 1)
                                     .background(src == .gps ? Color.teal.opacity(0.18) : Color.indigo.opacity(0.18))

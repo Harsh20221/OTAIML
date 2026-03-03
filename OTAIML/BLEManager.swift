@@ -34,6 +34,12 @@ import UIKit
 
 // MARK: - PeerData
 
+/// Indicates which sensor produced the displayed distance.
+enum DistanceSource {
+    case gps   // haversine from GPS coordinates
+    case ble   // log-distance path-loss from RSSI
+}
+
 struct PeerData: Identifiable, Equatable {
     let id: String
     var name:       String
@@ -43,6 +49,7 @@ struct PeerData: Identifiable, Equatable {
     var latitude:   Float    // decimal degrees; 0 = no GPS fix
     var longitude:  Float
     var lastSeen:   Date
+    var rssi:       Int = -100   // dBm; -100 = not yet measured
 
     var velocityKmh: Float { max(0, velocity * 3.6) }
     var fogLevel:    FogLevel { FogLevel.from(visibility: visibility) }
@@ -58,6 +65,32 @@ struct PeerData: Identifiable, Equatable {
         guard abs(latitude) > 0.001 || abs(longitude) > 0.001 else { return nil }
         return haversineMetres(lat1: lat, lon1: lon,
                                lat2: Double(latitude), lon2: Double(longitude))
+    }
+
+    /// BLE signal-strength distance using the log-distance path-loss model.
+    ///   d = 10 ^ ((A − RSSI) / (10 · n))
+    /// A = −59 dBm  — typical iPhone BLE measured RSSI at exactly 1 m
+    /// n = 2.5      — balanced indoor/outdoor path-loss exponent
+    /// Returns nil when RSSI is unknown or too low to be meaningful.
+    var rssiDistance: Double? {
+        guard rssi > -95 && rssi < 0 else { return nil }
+        let d = pow(10.0, (-59.0 - Double(rssi)) / 25.0)
+        return min(d, 200)   // cap at 200 m (max reliable BLE range)
+    }
+
+    /// Returns the most accurate available distance estimate and its source.
+    /// Strategy:
+    ///   • GPS (haversine) when both devices have a real GPS fix — accurate outdoors.
+    ///   • BLE RSSI path-loss model as fallback — works indoors / no GPS.
+    func bestDistance(myLat: Double, myLon: Double) -> (metres: Double, source: DistanceSource)? {
+        let myHasFix  = abs(myLat)      > 0.001 || abs(myLon)      > 0.001
+        let peerHasFix = abs(latitude)  > 0.001 || abs(longitude)  > 0.001
+        if myHasFix && peerHasFix,
+           let g = distanceTo(lat: myLat, lon: myLon) {
+            return (g, .gps)
+        }
+        if let b = rssiDistance { return (b, .ble) }
+        return nil
     }
 }
 
@@ -85,6 +118,8 @@ class BLEManager: NSObject, ObservableObject {
     private var central: CBCentralManager!
     private var managedPeripherals: [String: CBPeripheral]    = [:]
     private var peerWriteChars:     [String: CBCharacteristic] = [:]
+    private var peerRSSI:           [String: Int]             = [:]   // most-recent dBm per peer
+    private var rssiPollCounter = 0
 
     // MARK: Peripheral side
     private var peripheralMgr: CBPeripheralManager!
@@ -121,14 +156,14 @@ class BLEManager: NSObject, ObservableObject {
 
         // 5 Hz: notify subscribed centrals (peripheral → central path)
         notifyTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            self?.notifySubscribers()
+            Task { @MainActor [weak self] in self?.notifySubscribers() }
         }
         // 5 Hz: write to connected peripherals (central → peripheral path)
         writeTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            self?.writeToAllPeers()
+            Task { @MainActor [weak self] in self?.writeToAllPeers() }
         }
         cleanupTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.removeStalePeers()
+            Task { @MainActor [weak self] in self?.removeStalePeers() }
         }
     }
 
@@ -197,6 +232,13 @@ class BLEManager: NSObject, ObservableObject {
             guard peripheral.state == .connected, let wc = peerWriteChars[id] else { continue }
             peripheral.writeValue(data, for: wc, type: .withoutResponse)
         }
+        // Poll RSSI every 2 s (10 ticks × 0.2 s timer).
+        rssiPollCounter += 1
+        if rssiPollCounter % 10 == 0 {
+            for peripheral in managedPeripherals.values where peripheral.state == .connected {
+                peripheral.readRSSI()
+            }
+        }
     }
 
     // MARK: - Encode / Decode
@@ -204,12 +246,18 @@ class BLEManager: NSObject, ObservableObject {
     private func encode(velocity: Float, heading: Float,
                         visibility: Float, latitude: Float, longitude: Float) -> Data {
         var data = Data(count: 20)
-        var v = velocity, h = heading, vis = visibility, lat = latitude, lon = longitude
-        withUnsafeBytes(of: &v)   { data.replaceSubrange( 0..<4,  with: $0) }
-        withUnsafeBytes(of: &h)   { data.replaceSubrange( 4..<8,  with: $0) }
-        withUnsafeBytes(of: &vis) { data.replaceSubrange( 8..<12, with: $0) }
-        withUnsafeBytes(of: &lat) { data.replaceSubrange(12..<16, with: $0) }
-        withUnsafeBytes(of: &lon) { data.replaceSubrange(16..<20, with: $0) }
+        var v   = velocity
+        var h   = heading
+        var vis = visibility
+        // Encode lat/lon as Int32 × 1e7 — 1e-7° precision ≈ 1.1 cm at equator.
+        // Same 4 bytes as Float32, but no quantization at ~1 m.
+        var latI = Int32(clamping: Int64(Double(latitude)  * 1e7))
+        var lonI = Int32(clamping: Int64(Double(longitude) * 1e7))
+        withUnsafeBytes(of: &v)    { data.replaceSubrange( 0..<4,  with: $0) }
+        withUnsafeBytes(of: &h)    { data.replaceSubrange( 4..<8,  with: $0) }
+        withUnsafeBytes(of: &vis)  { data.replaceSubrange( 8..<12, with: $0) }
+        withUnsafeBytes(of: &latI) { data.replaceSubrange(12..<16, with: $0) }
+        withUnsafeBytes(of: &lonI) { data.replaceSubrange(16..<20, with: $0) }
         return data
     }
 
@@ -220,8 +268,16 @@ class BLEManager: NSObject, ObservableObject {
         let v   = data.withUnsafeBytes { $0.load(fromByteOffset:  0, as: Float.self) }
         let h   = data.withUnsafeBytes { $0.load(fromByteOffset:  4, as: Float.self) }
         let vis = data.count >= 12 ? data.withUnsafeBytes { $0.load(fromByteOffset:  8, as: Float.self) } : -1
-        let lat = data.count >= 16 ? data.withUnsafeBytes { $0.load(fromByteOffset: 12, as: Float.self) } : 0
-        let lon = data.count >= 20 ? data.withUnsafeBytes { $0.load(fromByteOffset: 16, as: Float.self) } : 0
+        let lat: Float
+        let lon: Float
+        if data.count >= 20 {
+            let latI = data.withUnsafeBytes { $0.load(fromByteOffset: 12, as: Int32.self) }
+            let lonI = data.withUnsafeBytes { $0.load(fromByteOffset: 16, as: Int32.self) }
+            lat = Float(Double(latI) / 1e7)
+            lon = Float(Double(lonI) / 1e7)
+        } else {
+            lat = 0;  lon = 0
+        }
         return (v, h, vis, lat, lon)
     }
 
@@ -230,6 +286,7 @@ class BLEManager: NSObject, ObservableObject {
     private func upsertPeer(id: String, name: String,
                              velocity: Float, heading: Float,
                              visibility: Float, latitude: Float, longitude: Float) {
+        let rssiNow = peerRSSI[id] ?? -100
         var copy = peers
         if let i = copy.firstIndex(where: { $0.id == id }) {
             copy[i].velocity   = velocity
@@ -238,11 +295,12 @@ class BLEManager: NSObject, ObservableObject {
             copy[i].latitude   = latitude
             copy[i].longitude  = longitude
             copy[i].lastSeen   = Date()
+            copy[i].rssi       = rssiNow
         } else {
             copy.append(PeerData(id: id, name: name,
                                  velocity: velocity, heading: heading,
                                  visibility: visibility, latitude: latitude, longitude: longitude,
-                                 lastSeen: Date()))
+                                 lastSeen: Date(), rssi: rssiNow))
         }
         peers = copy
     }
@@ -266,6 +324,7 @@ extension BLEManager: CBCentralManagerDelegate {
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let id = peripheral.identifier.uuidString
+        peerRSSI[id] = RSSI.intValue   // store initial signal strength at discovery
         guard managedPeripherals[id] == nil else { return }
         peripheral.delegate = self
         managedPeripherals[id] = peripheral
@@ -341,6 +400,18 @@ extension BLEManager: CBPeripheralDelegate {
         let name = peripheral.name ?? "Peer \(String(id.prefix(4)).uppercased())"
         upsertPeer(id: id, name: name, velocity: v, heading: h,
                    visibility: vis, latitude: lat, longitude: lon)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral,
+                    didReadRSSI RSSI: NSNumber, error: (any Error)?) {
+        guard error == nil else { return }
+        let id  = peripheral.identifier.uuidString
+        let val = RSSI.intValue
+        peerRSSI[id] = val
+        // Live-update the published peer so the UI reflects new RSSI immediately.
+        if let i = peers.firstIndex(where: { $0.id == id }) {
+            peers[i].rssi = val
+        }
     }
 }
 

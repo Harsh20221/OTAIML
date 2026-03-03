@@ -55,6 +55,8 @@ struct ContentView: View {
                         locationManager: locationManager
                     )
 
+                    SensorFeedCard(lidar: lidarManager)
+
                     NearbyDevicesSection(
                         peers:  bleManager.peers,
                         myLat:  locationManager.latitude,
@@ -512,7 +514,14 @@ struct PeerRow: View {
     let myLat: Double
     let myLon: Double
 
+    // Closing-speed tracking
+    @State private var prevDist: Double? = nil
+    @State private var prevTime: Date   = .now
+    @State private var closingSpeed: Double? = nil   // m/s; <0 approaching, >0 diverging
+
     var body: some View {
+        let best = peer.bestDistance(myLat: myLat, myLon: myLon)
+
         HStack(spacing: 14) {
 
             // Avatar
@@ -525,7 +534,7 @@ struct PeerRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(peer.name).font(.subheadline.bold()).lineLimit(1)
 
-                // Row 1 — velocity + heading (always shown)
+                // Row 1 — velocity + heading
                 HStack(spacing: 14) {
                     Label(String(format: "%.1f km/h", peer.velocityKmh),
                           systemImage: "speedometer")
@@ -536,43 +545,92 @@ struct PeerRow: View {
                                  peer.heading, compassLabel(Double(peer.heading))),
                           systemImage: "location.north.fill")
                         .font(.caption).foregroundStyle(.orange)
-                        .contentTransition(.numericText())
-                        .animation(.easeInOut(duration: 0.2), value: peer.heading)
                 }
 
-                // Row 2 — distance + fog level (shown when available)
-                let dist = peer.distanceTo(lat: myLat, lon: myLon)
-                let hasFog = peer.visibility >= 0
-                if dist != nil || hasFog {
-                    HStack(spacing: 14) {
-                        if let d = dist {
-                            Label(formatDistance(d), systemImage: "arrow.left.and.right")
-                                .font(.caption).foregroundStyle(.teal)
-                                .contentTransition(.numericText())
-                                .animation(.easeInOut(duration: 0.3), value: d)
+                // Row 2 — distance + source tag + fog level
+                HStack(spacing: 14) {
+                    if let (d, src) = best {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Label(formatDistance(d),
+                                      systemImage: src == .gps ? "location.fill" : "antenna.radiowaves.left.and.right")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(src == .gps ? .teal : .indigo)
+                                    .contentTransition(.numericText())
+                                    .animation(.easeInOut(duration: 0.3), value: d)
+                                // Source badge
+                                Text(src == .gps ? "GPS" : "BLE")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .padding(.horizontal, 4).padding(.vertical, 1)
+                                    .background(src == .gps ? Color.teal.opacity(0.18) : Color.indigo.opacity(0.18))
+                                    .foregroundStyle(src == .gps ? .teal : .indigo)
+                                    .clipShape(Capsule())
+                            }
+                            if let cs = closingSpeed, abs(cs) > 0.3 {
+                                let arrow = cs < 0 ? "arrow.down.circle.fill" : "arrow.up.circle.fill"
+                                let col: Color = cs < 0 ? .green : .red
+                                Label(String(format: "%+.1f m/s", cs), systemImage: arrow)
+                                    .font(.system(size: 9)).foregroundStyle(col)
+                            }
                         }
-                        if hasFog {
-                            Label(peer.fogLevel.label,
-                                  systemImage: peer.fogLevel.sfSymbol)
-                                .font(.caption)
-                                .foregroundStyle(peer.fogLevel.color)
-                        }
+                    } else {
+                        // No GPS fix and no RSSI yet — show signal bars as placeholder
+                        Label("Locating…", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if peer.visibility >= 0 {
+                        Label(peer.fogLevel.label, systemImage: peer.fogLevel.sfSymbol)
+                            .font(.caption).foregroundStyle(peer.fogLevel.color)
                     }
                 }
             }
 
             Spacer()
 
-            // Live indicator
+            // Live indicator + RSSI dots + time-ago
             VStack(alignment: .trailing, spacing: 3) {
                 Circle().fill(.green).frame(width: 8, height: 8)
-                Text(peer.timeAgo).font(.caption2).foregroundStyle(.secondary)
+                // Signal strength: 4 bars, filled proportionally to RSSI
+                HStack(spacing: 1) {
+                    ForEach(rssiBarsFilled(peer.rssi).indices, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(rssiBarsFilled(peer.rssi)[i] ? Color.green : Color.secondary.opacity(0.3))
+                            .frame(width: 3, height: CGFloat(4 + i * 3))
+                    }
+                }
+                TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+                    Text(peer.timeAgo).font(.caption2).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(12)
         .background(.regularMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onChange(of: best?.metres) { _, newDist in
+            if let old = prevDist, let new = newDist {
+                let dt = Date.now.timeIntervalSince(prevTime)
+                if dt > 0.5 {
+                    closingSpeed = (new - old) / dt
+                    prevTime = .now
+                }
+            }
+            prevDist = newDist
+        }
     }
+}
+
+/// Returns 4 booleans: whether each RSSI signal-strength bar is filled.
+/// -50 dBm = excellent (4 bars), -95 dBm = very weak (1 bar).
+private func rssiBarsFilled(_ rssi: Int) -> [Bool] {
+    let bars: Int
+    switch rssi {
+    case ..<(-90):  bars = 0
+    case -90 ..< -75: bars = 1
+    case -75 ..< -60: bars = 2
+    case -60 ..< -50: bars = 3
+    default:          bars = 4
+    }
+    return (0..<4).map { $0 < bars }
 }
 
 // MARK: - Helpers

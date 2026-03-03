@@ -92,13 +92,24 @@ class LiDARManager: NSObject, ObservableObject {
     // MARK: Per-sensor visibility (for debug / UI breakdown)
     @Published var lidarVisibility:  Double = -1
     @Published var cameraVisibility: Double = -1
+    @Published var cameraScore:      Double = 1.0    // forwarded from CameraFogAnalyzer
+
+    // MARK: Live sensor images for UI
+    @Published var depthImage:  CGImage? = nil   // LiDAR jet-colour heatmap
+    @Published var cameraImage: CGImage? = nil   // camera frame (ARKit or AVFoundation)
 
     // MARK: ASA weights (live, for debug UI)
     @Published var wLidar:  Double = 0.5
     @Published var wCamera: Double = 0.5
 
+    // MARK: Algorithm ensemble contributions (live, for debug UI)
+    @Published var asaContrib:   Double = 1.0 / 3.0
+    @Published var psoContrib:   Double = 1.0 / 3.0
+    @Published var gdContrib:    Double = 1.0 / 3.0
+    @Published var dominantAlgo: String = "Ensemble"
+
     // MARK: Sub-managers
-    private let cameraAnalyzer = CameraFogAnalyzer()
+    let cameraAnalyzer         = CameraFogAnalyzer()   // internal: SensorFeedCard uses captureSession
     private let fusionEngine   = FogFusionEngine()
 
     // MARK: LiDAR / ARKit
@@ -127,6 +138,19 @@ class LiDARManager: NSObject, ObservableObject {
             }
             .store(in: &cancellables)
 
+        // Forward camera clarity score for the live sensor card
+        cameraAnalyzer.$cameraScore
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] s in self?.cameraScore = s }
+            .store(in: &cancellables)
+
+        // Forward the live camera thumbnail (generated in processFrame, works for both
+        // the ARKit path on LiDAR devices and the AVFoundation fallback path)
+        cameraAnalyzer.$previewImage
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] img in self?.cameraImage = img }
+            .store(in: &cancellables)
+
         startSensors()
     }
 
@@ -141,10 +165,16 @@ class LiDARManager: NSObject, ObservableObject {
     // MARK: - Private
 
     private func startSensors() {
-        // LiDAR (optional)
-        if isAvailable { startLiDAR() }
-        // Camera (always)
-        cameraAnalyzer.startSession()
+        if isAvailable {
+            startLiDAR()
+            // ARKit takes exclusive access to the camera hardware.
+            // AVCaptureSession MUST NOT run alongside ARSession — both would
+            // fight for the same sensor and AVFoundation loses (black feed).
+            // Instead, ARFrame.capturedImage is fed to CameraFogAnalyzer below.
+        } else {
+            // No LiDAR: fall back to AVFoundation for camera analysis.
+            cameraAnalyzer.startSession()
+        }
         isRunning = true
     }
 
@@ -179,6 +209,10 @@ class LiDARManager: NSObject, ObservableObject {
         fogLevel        = fusionEngine.fusedFogLevel
         wLidar          = fusionEngine.wLidar
         wCamera         = fusionEngine.wCamera
+        asaContrib      = fusionEngine.asaContrib
+        psoContrib      = fusionEngine.psoContrib
+        gdContrib       = fusionEngine.gdContrib
+        dominantAlgo    = fusionEngine.dominantAlgo
     }
 }
 
@@ -189,6 +223,10 @@ extension LiDARManager: ARSessionDelegate {
     /// Called at ~60 fps on the main thread (session was created on @MainActor).
     /// We throttle to ~2 Hz to keep CPU usage minimal.
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        // Feed camera image to analyzer on every frame; it throttles to ~5 Hz internally.
+        // Camera analysis does not need a tracking lock, so this runs unconditionally.
+        cameraAnalyzer.analyzeARFrame(frame.capturedImage)
+
         frameSkipCounter += 1
         guard frameSkipCounter % 30 == 0,
               let depthData = frame.sceneDepth else { return }
@@ -294,7 +332,51 @@ extension LiDARManager: ARSessionDelegate {
             }
         }()
 
+        // ── Generate jet-coloured depth preview ───────────────────────────
+        // Stride-2 thumbnail (≈ 128×96) generated while buffers are still locked.
+        let ps = max(1, W / 128)              // stride → target ≈128 wide
+        let pW = W / ps;  let pH = H / ps
+        var rgba = [UInt8](repeating: 0, count: pW * pH * 4)
+        for py in 0..<pH {
+            for px in 0..<pW {
+                let d = depthPtr[py * ps * W + px * ps]
+                let c = confPtr [py * ps * W + px * ps]
+                let (r, g, b) = jetColor(depth: d, conf: c)
+                let oi = (py * pW + px) * 4
+                rgba[oi] = r;  rgba[oi+1] = g;  rgba[oi+2] = b;  rgba[oi+3] = 255
+            }
+        }
+        if let provider = CGDataProvider(data: Data(rgba) as CFData) {
+            depthImage = CGImage(
+                width: pW, height: pH,
+                bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: pW * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider,
+                decode: nil, shouldInterpolate: true, intent: .defaultIntent
+            )
+        }
+
         lidarVisibility = vis
         runFusion()
     }
+
+    // MARK: – Depth colour helpers
+
+    /// Jet colourmap: depth 0.35 m → blue, 20 m → red.  Low-confidence dimmed.
+    private func jetColor(depth: Float, conf: UInt8) -> (UInt8, UInt8, UInt8) {
+        guard depth.isFinite, depth > 0 else { return (20, 20, 32) }   // invalid = near-black
+        // Map 0.35…20 m → 0…1 (linear)
+        let t = Float(max(0, min(1, (depth - 0.35) / 19.65)))
+        // Standard jet colormap via piecewise linear approximation
+        let r = jClip(1.5 - abs(4*t - 3))
+        let g = jClip(1.5 - abs(4*t - 2))
+        let b = jClip(1.5 - abs(4*t - 1))
+        let dim: Float = conf == 0 ? 0.40 : 1.0   // dim low-confidence pixels
+        return (jByte(r * dim), jByte(g * dim), jByte(b * dim))
+    }
+
+    @inline(__always) private func jClip(_ v: Float) -> Float { max(0, min(1, v)) }
+    @inline(__always) private func jByte(_ v: Float) -> UInt8 { UInt8(max(0, min(255, v * 255))) }
 }

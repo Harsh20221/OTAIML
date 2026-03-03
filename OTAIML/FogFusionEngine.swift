@@ -1,39 +1,39 @@
-//
+
 //  FogFusionEngine.swift
 //  OTAIML
 //
-//  Sensor-fusion layer combining LiDAR and camera fog estimates.
+//  Sensor-fusion layer: three algorithms run in parallel, ensembled by
+//  inverse-energy weighting so the most accurate algorithm dominates.
 //
-//  Algorithm: Adaptive Simulated Annealing (ASA)
-//  ─────────────────────────────────────────────
-//  Simulated Annealing (SA) is a stochastic optimisation algorithm that
-//  searches for the global minimum of an energy function by:
-//    1. Perturbing the current solution by a random step.
-//    2. Always accepting improvements (ΔE < 0).
-//    3. Accepting regressions with probability P = exp(–ΔE / T).
-//    4. Cooling T over time: T(k) = T₀ × α^k
+//  ─────────────────────────────────────────────────────────────────────
+//  Algorithm 1 — Adaptive Simulated Annealing (ASA)
+//  ─────────────────────────────────────────────────────────────────────
+//  Stochastic global-search.  Accepts regressions with P = exp(–ΔE/T).
+//  Adaptive step-size σ: grows when acceptance-rate > 70 % (explore),
+//  shrinks when < 30 % (fine-tune).
 //
-//  "Adaptive" means the perturbation step size σ and cooling rate α
-//  themselves adapt based on recent acceptance history:
-//    • High acceptance rate (σ too small) → increase σ to explore more.
-//    • Low acceptance rate  (σ too large) → shrink σ for finer search.
+//  ─────────────────────────────────────────────────────────────────────
+//  Algorithm 2 — Particle Swarm Optimisation (PSO)
+//  ─────────────────────────────────────────────────────────────────────
+//  6 particles explore (θ_lidar, θ_camera).  Each particle is pulled
+//  toward its own personal best and the global best across the swarm.
+//    v(t+1) = w·v(t) + c₁·r₁·(pBest−x) + c₂·r₂·(gBest−x)
+//    x(t+1) = x(t) + v(t+1)
 //
-//  What we optimise
-//  ────────────────
-//  State:   w = (w_lidar, w_camera)  where w_lidar + w_camera = 1, both ≥ 0.
-//           Enforced via softmax:  w_i = exp(θ_i) / Σ exp(θ_j)
-//           Optimise θ = (θ_lidar, θ_camera) ∈ ℝ² unconstrained.
+//  ─────────────────────────────────────────────────────────────────────
+//  Algorithm 3 — Gradient Descent + Momentum (GDM)
+//  ─────────────────────────────────────────────────────────────────────
+//  Numerical gradient via finite differences; momentum for speed:
+//    m(t+1) = β·m(t) + η·∇E(θ)
+//    θ(t+1) = θ(t) − m(t+1)
 //
-//  Energy:  E(θ) = Σ_i [ (fused_vis - sensor_i_vis)² × sensorReliability_i ]
-//           → penalises divergence from reliable sensors.
-//           → if LiDAR is unavailable its weight term is excluded.
+//  ─────────────────────────────────────────────────────────────────────
+//  Ensemble
+//  ─────────────────────────────────────────────────────────────────────
+//  weight_i = exp(−k·E_i) / Σ exp(−k·E_j)   (lower energy → higher weight)
+//  θ_ensemble = Σ weight_i · θ_i
+//  fusedVisibility = fusedEstimate( softmax(θ_ensemble) )
 //
-//  Output:  fusedVisibility  (metres)
-//           fusedFogLevel    (FogLevel enum)
-//           weights          (Float, Float) → shown in debug UI
-//
-//  Timing:  Called every ~500 ms (tied to LiDAR 2 Hz tick).
-//           One ASA micro-iteration per call keeps CPU negligible.
 
 import Foundation
 import SwiftUI
@@ -46,6 +46,15 @@ struct SensorReading {
     let score:      Double   // confidence [0,1]: higher = more reliable this frame
 }
 
+// MARK: - PSO Particle (private)
+
+private struct Particle {
+    var pos:        (Double, Double)    // (θ_lidar, θ_camera)
+    var vel:        (Double, Double)    // velocity in θ-space
+    var pBest:      (Double, Double)    // personal best position
+    var pBestEnergy: Double = .infinity
+}
+
 // MARK: - FogFusionEngine
 
 @MainActor
@@ -53,155 +62,236 @@ final class FogFusionEngine: ObservableObject {
 
     // MARK: Published outputs
 
-    @Published var fusedVisibility: Double  = 100.0
+    // MARK: – Published outputs
+
+    @Published var fusedVisibility: Double   = 100.0
     @Published var fusedFogLevel:   FogLevel = .clear
-    @Published var wLidar:  Double = 0.5    // current weight for LiDAR  (display only)
-    @Published var wCamera: Double = 0.5    // current weight for camera (display only)
+    @Published var wLidar:          Double   = 0.5
+    @Published var wCamera:         Double   = 0.5
 
-    // MARK: ASA state
+    /// Ensemble contribution of each algorithm ∈ [0,1], sum ≈ 1.
+    @Published var asaContrib:   Double = 1.0 / 3.0
+    @Published var psoContrib:   Double = 1.0 / 3.0
+    @Published var gdContrib:    Double = 1.0 / 3.0
+    @Published var dominantAlgo: String = "Ensemble"
 
-    // θ = (θ_lidar, θ_camera) — unbounded; weights derived via softmax
-    private var theta: (Double, Double) = (0.0, 0.0)   // equal weights initially
+    // MARK: – ASA state
 
-    private var temperature: Double = 1.0      // T₀
-    private let coolingRate:  Double = 0.98    // α per iteration
-    private let tempFloor:    Double = 0.01    // T_min — keep some exploration
-    private let tempReset:    Double = 1.0     // reheat if sensors diverge strongly
+    private var asaTheta:    (Double, Double) = (0.0, 0.0)
+    private var temperature: Double = 1.0
+    private let coolingRate: Double = 0.98
+    private let tempFloor:   Double = 0.01
+    private let tempReset:   Double = 1.0
 
-    private var stepSize:  Double = 0.3        // σ for gaussian perturbation
+    private var stepSize:  Double = 0.30
     private let stepMin:   Double = 0.02
-    private let stepMax:   Double = 1.5
+    private let stepMax:   Double = 1.50
 
-    // Acceptance tracking for adaptive step size (rolling window of 20)
     private var recentAccepts: [Bool] = []
     private let windowSize = 20
+    private var asaBestEnergy: Double = .infinity
 
-    // Current best energy
-    private var bestEnergy: Double = .infinity
+    // MARK: – PSO state
 
-    // MARK: - Public API
+    private var particles:          [Particle] = []
+    private var psoGlobalBest:       (Double, Double) = (0.0, 0.0)
+    private var psoGlobalBestEnergy: Double = .infinity
 
-    /// Feed new sensor readings; returns the fused visibility (metres).
+    private let psoW:      Double = 0.72    // inertia weight
+    private let psoC1:     Double = 1.49    // cognitive coefficient
+    private let psoC2:     Double = 1.49    // social coefficient
+    private let psoMaxVel: Double = 0.80
+    private let psoCount          = 6
+
+    // MARK: – GD+Momentum state
+
+    private var gdTheta:    (Double, Double) = (0.3, -0.3)   // slight LiDAR bias initially
+    private var gdMomentum: (Double, Double) = (0.0,  0.0)
+    private let gdLR:   Double = 0.10    // learning rate η
+    private let gdBeta: Double = 0.85    // momentum coefficient β
+    private let gdEps:  Double = 0.01    // finite-difference step ε
+
+    // MARK: – Init
+
+    init() {
+        initPSO()
+    }
+
+    private func initPSO() {
+        particles = (0..<psoCount).map { _ in
+            let p = (Double.random(in: -1.5...1.5), Double.random(in: -1.5...1.5))
+            return Particle(pos: p, vel: (0, 0), pBest: p)
+        }
+    }
+
+    // MARK: – Public API
+
+    /// Feed new sensor readings; returns the ensemble-fused visibility (metres).
     @discardableResult
     func update(lidar: SensorReading, camera: SensorReading) -> Double {
 
-        // ── Softmax weights from current θ ───────────────────────────────
-        let (wL, wC) = softmax(theta)
+        // ── One step from each algorithm ─────────────────────────────────
+        let asaVis = stepASA(lidar: lidar, camera: camera)
+        let psoVis = stepPSO(lidar: lidar, camera: camera)
+        let gdVis  = stepGD( lidar: lidar, camera: camera)
 
-        // ── Fused estimate ────────────────────────────────────────────────
-        let fused = fusedEstimate(wL: wL, wC: wC, lidar: lidar, camera: camera)
+        // ── Inverse-energy ensemble weights ──────────────────────────────
+        // weight_i = exp(−k·E_i); lower energy → more trust.
+        let k  = 8.0
+        let wa = exp(-k * energy(fused: asaVis, lidar: lidar, camera: camera))
+        let wp = exp(-k * energy(fused: psoVis, lidar: lidar, camera: camera))
+        let wg = exp(-k * energy(fused: gdVis,  lidar: lidar, camera: camera))
+        let ws = wa + wp + wg + 1e-12
+        let wASA = wa / ws;  let wPSO = wp / ws;  let wGD = wg / ws
 
-        // ── Energy ────────────────────────────────────────────────────────
-        let eNow = energy(fused: fused, lidar: lidar, camera: camera)
+        // ── Ensemble θ ────────────────────────────────────────────────────
+        let eT0 = wASA * asaTheta.0 + wPSO * psoGlobalBest.0 + wGD * gdTheta.0
+        let eT1 = wASA * asaTheta.1 + wPSO * psoGlobalBest.1 + wGD * gdTheta.1
 
-        // ── ASA perturbation ──────────────────────────────────────────────
-        let dTheta0 = sampleGaussian() * stepSize
-        let dTheta1 = sampleGaussian() * stepSize
-        let thetaNew: (Double, Double) = (theta.0 + dTheta0, theta.1 + dTheta1)
-
-        let (wLn, wCn) = softmax(thetaNew)
-        let fusedNew   = fusedEstimate(wL: wLn, wC: wCn, lidar: lidar, camera: camera)
-        let eNew       = energy(fused: fusedNew, lidar: lidar, camera: camera)
-
-        let deltaE = eNew - eNow
-        let accepted: Bool
-        if deltaE < 0 {
-            accepted = true                                           // always accept improvements
-        } else {
-            let prob = exp(-deltaE / max(temperature, 1e-9))
-            accepted = Double.random(in: 0..<1) < prob
-        }
-
-        if accepted {
-            theta = thetaNew
-        }
-
-        // ── Track acceptance & adapt step size ───────────────────────────
-        recentAccepts.append(accepted)
-        if recentAccepts.count > windowSize { recentAccepts.removeFirst() }
-
-        if recentAccepts.count == windowSize {
-            let acceptRate = Double(recentAccepts.filter { $0 }.count) / Double(windowSize)
-            if acceptRate > 0.70 {
-                stepSize = min(stepSize * 1.1, stepMax)   // explore more
-            } else if acceptRate < 0.30 {
-                stepSize = max(stepSize * 0.9, stepMin)   // fine-tune
-            }
-        }
-
-        // ── Cool temperature ──────────────────────────────────────────────
-        temperature = max(temperature * coolingRate, tempFloor)
-
-        // ── Reheat when sensors strongly disagree (new environmental state)
-        let sensorDivergence = abs((lidar.visibility >= 0 ? lidar.visibility : fused) - camera.visibility)
-        if sensorDivergence > 40 {
-            temperature = max(temperature, tempReset * 0.5)
-        }
-
-        // ── Recompute best fused with current (possibly updated) θ ────────
-        let (wLf, wCf) = softmax(theta)
+        let (wLf, wCf) = softmax((eT0, eT1))
         let fusedFinal  = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
         let level        = FogLevel.from(visibility: Float(fusedFinal))
 
-        // ── Track global best ─────────────────────────────────────────────
-        let eFinal = energy(fused: fusedFinal, lidar: lidar, camera: camera)
-        if eFinal < bestEnergy { bestEnergy = eFinal }
+        // ── Dominant algorithm ────────────────────────────────────────────
+        let maxW = max(wASA, max(wPSO, wGD))
+        let dominant = maxW == wASA ? "ASA" : (maxW == wPSO ? "PSO" : "GD")
 
         // ── Publish ───────────────────────────────────────────────────────
         fusedVisibility = fusedFinal
         fusedFogLevel   = level
         wLidar          = wLf
         wCamera         = wCf
+        asaContrib      = wASA
+        psoContrib      = wPSO
+        gdContrib       = wGD
+        dominantAlgo    = dominant
 
         return fusedFinal
     }
 
-    // MARK: - Helpers
+    // MARK: – ASA step
 
-    /// Weighted average; skips unavailable sensors.
+    private func stepASA(lidar: SensorReading, camera: SensorReading) -> Double {
+        let (wL, wC) = softmax(asaTheta)
+        let fused    = fusedEstimate(wL: wL, wC: wC, lidar: lidar, camera: camera)
+        let eNow     = energy(fused: fused, lidar: lidar, camera: camera)
+
+        let tn = (asaTheta.0 + sampleGaussian() * stepSize,
+                  asaTheta.1 + sampleGaussian() * stepSize)
+        let (wLn, wCn) = softmax(tn)
+        let eNew = energy(fused: fusedEstimate(wL: wLn, wC: wCn, lidar: lidar, camera: camera),
+                          lidar: lidar, camera: camera)
+
+        let dE = eNew - eNow
+        let accepted = dE < 0 || Double.random(in: 0..<1) < exp(-dE / max(temperature, 1e-9))
+        if accepted { asaTheta = tn }
+
+        // Adaptive step size
+        recentAccepts.append(accepted)
+        if recentAccepts.count > windowSize { recentAccepts.removeFirst() }
+        if recentAccepts.count == windowSize {
+            let r = Double(recentAccepts.filter { $0 }.count) / Double(windowSize)
+            if      r > 0.70 { stepSize = min(stepSize * 1.10, stepMax) }
+            else if r < 0.30 { stepSize = max(stepSize * 0.90, stepMin) }
+        }
+
+        temperature = max(temperature * coolingRate, tempFloor)
+
+        let div = abs((lidar.visibility >= 0 ? lidar.visibility : fused)
+                      - (camera.visibility >= 0 ? camera.visibility : fused))
+        if div > 40 { temperature = max(temperature, tempReset * 0.5) }
+
+        let (wLf, wCf) = softmax(asaTheta)
+        return fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+    }
+
+    // MARK: – PSO step
+
+    private func stepPSO(lidar: SensorReading, camera: SensorReading) -> Double {
+        for i in 0..<particles.count {
+            let r1 = (Double.random(in: 0...1), Double.random(in: 0...1))
+            let r2 = (Double.random(in: 0...1), Double.random(in: 0...1))
+
+            var v0 = psoW * particles[i].vel.0
+                   + psoC1 * r1.0 * (particles[i].pBest.0 - particles[i].pos.0)
+                   + psoC2 * r2.0 * (psoGlobalBest.0       - particles[i].pos.0)
+            var v1 = psoW * particles[i].vel.1
+                   + psoC1 * r1.1 * (particles[i].pBest.1 - particles[i].pos.1)
+                   + psoC2 * r2.1 * (psoGlobalBest.1       - particles[i].pos.1)
+
+            v0 = max(-psoMaxVel, min(psoMaxVel, v0))
+            v1 = max(-psoMaxVel, min(psoMaxVel, v1))
+            particles[i].vel = (v0, v1)
+            particles[i].pos = (particles[i].pos.0 + v0, particles[i].pos.1 + v1)
+
+            let (wL, wC) = softmax(particles[i].pos)
+            let e = energy(fused: fusedEstimate(wL: wL, wC: wC, lidar: lidar, camera: camera),
+                           lidar: lidar, camera: camera)
+
+            if e < particles[i].pBestEnergy {
+                particles[i].pBest       = particles[i].pos
+                particles[i].pBestEnergy = e
+            }
+            if e < psoGlobalBestEnergy {
+                psoGlobalBest       = particles[i].pos
+                psoGlobalBestEnergy = e
+            }
+        }
+        let (wL, wC) = softmax(psoGlobalBest)
+        return fusedEstimate(wL: wL, wC: wC, lidar: lidar, camera: camera)
+    }
+
+    // MARK: – Gradient Descent + Momentum step
+
+    private func stepGD(lidar: SensorReading, camera: SensorReading) -> Double {
+        let (wL0, wC0) = softmax(gdTheta)
+        let e0 = energy(fused: fusedEstimate(wL: wL0, wC: wC0, lidar: lidar, camera: camera),
+                        lidar: lidar, camera: camera)
+
+        let (wL1, wC1) = softmax((gdTheta.0 + gdEps, gdTheta.1))
+        let e1 = energy(fused: fusedEstimate(wL: wL1, wC: wC1, lidar: lidar, camera: camera),
+                        lidar: lidar, camera: camera)
+
+        let (wL2, wC2) = softmax((gdTheta.0, gdTheta.1 + gdEps))
+        let e2 = energy(fused: fusedEstimate(wL: wL2, wC: wC2, lidar: lidar, camera: camera),
+                        lidar: lidar, camera: camera)
+
+        let grad0 = (e1 - e0) / gdEps
+        let grad1 = (e2 - e0) / gdEps
+
+        gdMomentum = (gdBeta * gdMomentum.0 + gdLR * grad0,
+                      gdBeta * gdMomentum.1 + gdLR * grad1)
+        gdTheta    = (gdTheta.0 - gdMomentum.0,
+                      gdTheta.1 - gdMomentum.1)
+
+        let (wLf, wCf) = softmax(gdTheta)
+        return fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+    }
+
+    // MARK: – Shared helpers
+
     private func fusedEstimate(wL: Double, wC: Double,
-                               lidar: SensorReading, camera: SensorReading) -> Double {
-        let lidarOK  = lidar.visibility  >= 0
-        let cameraOK = camera.visibility >= 0
-
-        switch (lidarOK, cameraOK) {
-        case (true, true):
-            return wL * lidar.visibility + wC * camera.visibility
-        case (true, false):
-            return lidar.visibility
-        case (false, true):
-            return camera.visibility
-        case (false, false):
-            return fusedVisibility   // hold last known
+                                lidar: SensorReading, camera: SensorReading) -> Double {
+        switch (lidar.visibility >= 0, camera.visibility >= 0) {
+        case (true,  true):  return wL * lidar.visibility + wC * camera.visibility
+        case (true,  false): return lidar.visibility
+        case (false, true):  return camera.visibility
+        case (false, false): return fusedVisibility
         }
     }
 
-    /// Energy = weighted mean-squared deviation from each available sensor.
-    private func energy(fused: Double,
-                        lidar: SensorReading, camera: SensorReading) -> Double {
-        var e = 0.0
-        var n = 0.0
-        if lidar.visibility >= 0 {
-            let diff = fused - lidar.visibility
-            e += lidar.score  * diff * diff
-            n += lidar.score
-        }
-        if camera.visibility >= 0 {
-            let diff = fused - camera.visibility
-            e += camera.score * diff * diff
-            n += camera.score
-        }
+    private func energy(fused: Double, lidar: SensorReading, camera: SensorReading) -> Double {
+        var e = 0.0;  var n = 0.0
+        if lidar.visibility  >= 0 { let d = fused-lidar.visibility;  e += lidar.score  * d*d; n += lidar.score  }
+        if camera.visibility >= 0 { let d = fused-camera.visibility; e += camera.score * d*d; n += camera.score }
         return n > 0 ? e / n : 0
     }
 
-    /// Softmax: (θ₀, θ₁) → (w₀, w₁) with w₀ + w₁ = 1, both > 0.
     private func softmax(_ t: (Double, Double)) -> (Double, Double) {
-        let e0 = exp(t.0);  let e1 = exp(t.1)
-        let s  = e0 + e1
+        let e0 = exp(t.0);  let e1 = exp(t.1);  let s = e0 + e1
         return (e0 / s, e1 / s)
     }
 
-    /// Box-Muller standard normal sample.
     private func sampleGaussian() -> Double {
         let u1 = Double.random(in: 1e-10...1.0)
         let u2 = Double.random(in: 0.0..<1.0)

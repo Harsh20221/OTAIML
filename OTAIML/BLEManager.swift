@@ -4,14 +4,25 @@
 //
 //  Created by Harsh Kumar on 04/03/26.
 //
-//  Dual-role BLE manager:
-//    • Peripheral – advertises and notifies subscribed centrals at 5 Hz
-//    • Central   – scans, connects, and reads notifications from peers
+//  Full-duplex BLE — ONE connection carries data in BOTH directions.
 //
-//  Protocol
-//    Service UUID       : A1B2C3D4-E5F6-7890-ABCD-EF1234567890
-//    Characteristic UUID: A1B2C3D4-E5F6-7890-ABCD-EF1234567891
-//    Payload (8 bytes)  : Float32 velocity (m/s) | Float32 heading (°)
+//  Architecture
+//  ┌────────────────────────────────────────────────────────────────────┐
+//  │ Each device is both a Peripheral (advertiser) and Central.        │
+//  │                                                                    │
+//  │ When A (central) connects to B (peripheral):                      │
+//  │  • A subscribes to B's notifyChar → receives B's heading/speed    │
+//  │  • A writes its OWN data to B's writeChar                         │
+//  │    → B's didReceiveWrite fires → B stores A's heading/speed       │
+//  │                                                                    │
+//  │ Result: one BLE link, both directions. No reverse-connection.     │
+//  │ This avoids the iOS advertising-throttle that causes half-duplex. │
+//  └────────────────────────────────────────────────────────────────────┘
+//
+//  Service UUID     : A1B2C3D4-E5F6-7890-ABCD-EF1234567890
+//  Notify Char UUID : A1B2C3D4-E5F6-7890-ABCD-EF1234567891 (peripheral→central)
+//  Write  Char UUID : A1B2C3D4-E5F6-7890-ABCD-EF1234567892 (central→peripheral)
+//  Payload (8 bytes): Float32 velocity (m/s) ‖ Float32 heading (°)
 
 import Foundation
 import Combine
@@ -33,10 +44,8 @@ struct PeerData: Identifiable, Equatable {
         let s = Int(Date().timeIntervalSince(lastSeen))
         return s < 60 ? "\(s)s ago" : "\(s / 60)m ago"
     }
-    // NOTE: No custom == — Swift synthesises full structural equality.
-    // This is critical: SwiftUI uses == to diff view inputs. If we only
-    // compared by id, SwiftUI would skip re-rendering PeerRow when
-    // heading or velocity changed.
+    // No custom == — Swift synthesises full structural equality so SwiftUI
+    // re-renders PeerRow whenever velocity, heading, or lastSeen changes.
 }
 
 // MARK: - BLEManager
@@ -45,21 +54,25 @@ struct PeerData: Identifiable, Equatable {
 class BLEManager: NSObject, ObservableObject {
 
     // MARK: UUIDs
-    static let serviceUUID  = CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890")
-    static let dataCharUUID = CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567891")
+    static let serviceUUID    = CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890")
+    static let notifyCharUUID = CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567891")
+    static let writeCharUUID  = CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567892")
 
-    // MARK: Central
+    // MARK: Central side
     private var central: CBCentralManager!
+    /// Peripherals discovered and being managed (connected or connecting)
     private var managedPeripherals: [String: CBPeripheral] = [:]
+    /// Write characteristic per connected peripheral — used to send OUR data to each peer
+    private var peerWriteChars: [String: CBCharacteristic] = [:]
 
-    // MARK: Peripheral
+    // MARK: Peripheral side
     private var peripheralMgr: CBPeripheralManager!
-    private var dataChar: CBMutableCharacteristic?
-    /// True when CoreBluetooth's transmit queue is full; cleared in peripheralManagerIsReady.
+    private var notifyChar: CBMutableCharacteristic?
     private var bufferFull = false
 
-    // MARK: Internal timers
-    private var pushTimer:    Timer?
+    // MARK: Timers — run independently of SwiftUI's render loop
+    private var notifyTimer:  Timer?   // push our data via notifyChar (peripheral→central)
+    private var writeTimer:   Timer?   // write our data via writeChar (central→peripheral)
     private var cleanupTimer: Timer?
 
     // MARK: Published state
@@ -69,7 +82,7 @@ class BLEManager: NSObject, ObservableObject {
     @Published var centralState:    CBManagerState = .unknown
     @Published var peripheralState: CBManagerState = .unknown
 
-    // MARK: Own data (set by ContentView)
+    // MARK: Own data
     private(set) var ownVelocity: Float = 0.0
     private(set) var ownHeading:  Float = 0.0
 
@@ -77,68 +90,76 @@ class BLEManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        // Both managers deliver callbacks on the main queue
         central = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionShowPowerAlertKey: true])
         peripheralMgr = CBPeripheralManager(delegate: self, queue: .main,
                                             options: [CBPeripheralManagerOptionShowPowerAlertKey: true])
 
-        // 5 Hz push timer – completely independent of SwiftUI's render loop
-        pushTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            self?.pushToSubscribers()
+        // 5 Hz: push our data to subscribed centrals (peripheral→central path)
+        notifyTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            self?.notifySubscribers()
         }
-        // Prune peers that haven't been heard from in 15 s
+        // 5 Hz: write our data to all connected peripheral write characteristics (central→peripheral path)
+        writeTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            self?.writeToAllPeers()
+        }
         cleanupTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.removeStalePeers()
         }
     }
 
     deinit {
-        pushTimer?.invalidate()
+        notifyTimer?.invalidate()
+        writeTimer?.invalidate()
         cleanupTimer?.invalidate()
     }
 
     // MARK: - Public API
 
-    /// Called by ContentView whenever local velocity/heading changes.
-    /// Updates cached values and triggers an immediate BLE push.
     func updateMyData(velocity: Float, heading: Float) {
         ownVelocity = velocity
         ownHeading  = heading
-        pushToSubscribers()
+        notifySubscribers()   // immediate push as peripheral
+        writeToAllPeers()     // immediate write as central
     }
 
     // MARK: - Peripheral helpers
 
-    private func setupAndAdvertise() {
+    private func setupService() {
         peripheralMgr.removeAllServices()
-        dataChar  = nil
+        notifyChar = nil
         bufferFull = false
 
-        let char = CBMutableCharacteristic(
-            type:        BLEManager.dataCharUUID,
+        // notifyChar: peripheral pushes its own data to subscribed centrals
+        let nc = CBMutableCharacteristic(
+            type:        BLEManager.notifyCharUUID,
             properties:  [.read, .notify],
             value:       nil,
             permissions: [.readable]
         )
-        dataChar = char
+        // writeChar: centrals write THEIR own data here so peripheral knows about them
+        let wc = CBMutableCharacteristic(
+            type:        BLEManager.writeCharUUID,
+            properties:  [.write, .writeWithoutResponse],
+            value:       nil,
+            permissions: [.writeable]
+        )
+        notifyChar = nc
 
         let service = CBMutableService(type: BLEManager.serviceUUID, primary: true)
-        service.characteristics = [char]
+        service.characteristics = [nc, wc]
         peripheralMgr.add(service)
-        // Advertising starts in peripheralManager(_:didAdd:error:)
     }
 
-    /// Sends current velocity+heading to all subscribed centrals.
-    /// Skips only when the transmit buffer is full (bufferFull) or peripheral not ready.
-    /// Does NOT gate on a subscriber-ID set — that set could be stale after a BT restart.
-    /// CoreBluetooth's updateValue silently no-ops when no one is subscribed.
-    private func pushToSubscribers() {
+    private func notifySubscribers() {
         guard !bufferFull,
-              let char = dataChar,
+              let char = notifyChar,
               peripheralState == .poweredOn else { return }
-        let data = encode(velocity: ownVelocity, heading: ownHeading)
-        let sent = peripheralMgr.updateValue(data, for: char, onSubscribedCentrals: nil)
+        let sent = peripheralMgr.updateValue(
+            encode(velocity: ownVelocity, heading: ownHeading),
+            for: char,
+            onSubscribedCentrals: nil
+        )
         if !sent { bufferFull = true }
     }
 
@@ -153,6 +174,17 @@ class BLEManager: NSObject, ObservableObject {
         isScanning = true
     }
 
+    /// Write our own data to every connected peer's write characteristic.
+    /// This is the central→peripheral direction of the full-duplex link.
+    private func writeToAllPeers() {
+        let data = encode(velocity: ownVelocity, heading: ownHeading)
+        for (id, peripheral) in managedPeripherals {
+            guard peripheral.state == .connected,
+                  let wc = peerWriteChars[id] else { continue }
+            peripheral.writeValue(data, for: wc, type: .withoutResponse)
+        }
+    }
+
     // MARK: - Encode / Decode
 
     private func encode(velocity: Float, heading: Float) -> Data {
@@ -163,7 +195,7 @@ class BLEManager: NSObject, ObservableObject {
         return data
     }
 
-    private func decode(data: Data) -> (velocity: Float, heading: Float)? {
+    private func decode(_ data: Data) -> (velocity: Float, heading: Float)? {
         guard data.count >= 8 else { return nil }
         let v = data.withUnsafeBytes { $0.load(fromByteOffset: 0, as: Float.self) }
         let h = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: Float.self) }
@@ -183,7 +215,7 @@ class BLEManager: NSObject, ObservableObject {
                                  velocity: velocity, heading: heading,
                                  lastSeen: Date()))
         }
-        peers = copy   // single assignment → @Published fires exactly once
+        peers = copy   // single assignment fires @Published exactly once
     }
 
     private func removeStalePeers() {
@@ -197,11 +229,8 @@ extension BLEManager: CBCentralManagerDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         centralState = central.state
-        if central.state == .poweredOn {
-            startScanning()
-        } else {
-            isScanning = false
-        }
+        if central.state == .poweredOn { startScanning() }
+        else { isScanning = false }
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -218,18 +247,16 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager,
                         didConnect peripheral: CBPeripheral) {
         peripheral.discoverServices([BLEManager.serviceUUID])
-        // Keep scanning for additional peers
-        startScanning()
+        startScanning()   // keep scanning for additional peers
     }
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral,
                         error: (any Error)?) {
         let id = peripheral.identifier.uuidString
+        peerWriteChars.removeValue(forKey: id)
         peers.removeAll { $0.id == id }
-        // Immediately try to reconnect to this peripheral
-        central.connect(peripheral, options: nil)
-        // Also resume scanning so new peers can be found
+        central.connect(peripheral, options: nil)   // auto-reconnect
         startScanning()
     }
 
@@ -249,7 +276,10 @@ extension BLEManager: CBPeripheralDelegate {
                     didDiscoverServices error: (any Error)?) {
         guard error == nil, let services = peripheral.services else { return }
         for svc in services where svc.uuid == BLEManager.serviceUUID {
-            peripheral.discoverCharacteristics([BLEManager.dataCharUUID], for: svc)
+            peripheral.discoverCharacteristics(
+                [BLEManager.notifyCharUUID, BLEManager.writeCharUUID],
+                for: svc
+            )
         }
     }
 
@@ -257,9 +287,21 @@ extension BLEManager: CBPeripheralDelegate {
                     didDiscoverCharacteristicsFor service: CBService,
                     error: (any Error)?) {
         guard error == nil, let chars = service.characteristics else { return }
-        for char in chars where char.uuid == BLEManager.dataCharUUID {
-            peripheral.readValue(for: char)             // read current value immediately
-            peripheral.setNotifyValue(true, for: char)  // subscribe to ongoing updates
+        let id = peripheral.identifier.uuidString
+        for char in chars {
+            switch char.uuid {
+            case BLEManager.notifyCharUUID:
+                // Subscribe to receive the peer's velocity/heading
+                peripheral.readValue(for: char)
+                peripheral.setNotifyValue(true, for: char)
+            case BLEManager.writeCharUUID:
+                // Store so writeToAllPeers() can use it, then send immediately
+                peerWriteChars[id] = char
+                let data = encode(velocity: ownVelocity, heading: ownHeading)
+                peripheral.writeValue(data, for: char, type: .withoutResponse)
+            default:
+                break
+            }
         }
     }
 
@@ -267,9 +309,9 @@ extension BLEManager: CBPeripheralDelegate {
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: (any Error)?) {
         guard error == nil,
-              characteristic.uuid == BLEManager.dataCharUUID,
+              characteristic.uuid == BLEManager.notifyCharUUID,
               let data = characteristic.value,
-              let (v, h) = decode(data: data) else { return }
+              let (v, h) = decode(data) else { return }
         let id   = peripheral.identifier.uuidString
         let name = peripheral.name ?? "Peer \(String(id.prefix(4)).uppercased())"
         upsertPeer(id: id, name: name, velocity: v, heading: h)
@@ -283,10 +325,10 @@ extension BLEManager: CBPeripheralManagerDelegate {
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         peripheralState = peripheral.state
         if peripheral.state == .poweredOn {
-            setupAndAdvertise()
+            setupService()
         } else {
             isAdvertising = false
-            dataChar   = nil
+            notifyChar = nil
             bufferFull = false
         }
     }
@@ -309,30 +351,43 @@ extension BLEManager: CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager,
                            central: CBCentral,
                            didSubscribeTo characteristic: CBCharacteristic) {
-        // Request minimum connection latency for real-time updates
         peripheral.setDesiredConnectionLatency(.low, for: central)
-        // Push immediately so the central gets a reading right away
         bufferFull = false
-        pushToSubscribers()
+        notifySubscribers()   // push current data immediately on subscribe
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager,
                            central: CBCentral,
-                           didUnsubscribeFrom characteristic: CBCharacteristic) {
-        // Nothing to track — updateValue handles empty subscriber lists gracefully
-    }
+                           didUnsubscribeFrom characteristic: CBCharacteristic) {}
 
-    /// CoreBluetooth calls this when the transmit queue drains after a
-    /// previous updateValue returned false – retry immediately.
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
-        bufferFull = false   // queue drained — safe to push again
-        pushToSubscribers()
+        bufferFull = false
+        notifySubscribers()
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager,
                            didReceiveRead request: CBATTRequest) {
-        guard request.characteristic.uuid == BLEManager.dataCharUUID else { return }
+        guard request.characteristic.uuid == BLEManager.notifyCharUUID else { return }
         request.value = encode(velocity: ownVelocity, heading: ownHeading)
         peripheral.respond(to: request, withResult: .success)
+    }
+
+    /// Central is writing its own velocity/heading to our writeChar.
+    /// This is how full-duplex works: the connected central tells US about itself.
+    func peripheralManager(_ peripheral: CBPeripheralManager,
+                           didReceiveWrite requests: [CBATTRequest]) {
+        for request in requests {
+            guard request.characteristic.uuid == BLEManager.writeCharUUID,
+                  let data = request.value,
+                  let (v, h) = decode(data) else { continue }
+            let id   = request.central.identifier.uuidString
+            let name = managedPeripherals[id]?.name
+                    ?? "Peer \(String(id.prefix(4)).uppercased())"
+            upsertPeer(id: id, name: name, velocity: v, heading: h)
+            // Respond only for .write (not .writeWithoutResponse)
+            if request.characteristic.properties.contains(.write) {
+                peripheral.respond(to: request, withResult: .success)
+            }
+        }
     }
 }

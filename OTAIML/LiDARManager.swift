@@ -104,8 +104,9 @@ class LiDARManager: NSObject, ObservableObject {
     // MARK: LiDAR / ARKit
     private var session: ARSession?
     private var frameSkipCounter = 0
-    /// EMA of the LiDAR high-confidence ratio (starts at 1 = clear).
-    private var smoothedRatio: Double = 1.0
+    /// EMA of the LiDAR high-confidence ratio.
+    /// nil = not yet initialised; first real frame sets it directly (no startup bias).
+    private var smoothedRatio: Double? = nil
 
     // MARK: Combine subscriptions
     private var cancellables = Set<AnyCancellable>()
@@ -155,10 +156,15 @@ class LiDARManager: NSObject, ObservableObject {
 
     /// Combine latest sensor readings through the ASA fusion engine.
     private func runFusion() {
-        let lidarReading  = SensorReading(visibility: lidarVisibility,
-                                          score: lidarVisibility  >= 0 ? 0.75 : 0.0)
-        let cameraReading = SensorReading(visibility: cameraVisibility,
-                                          score: cameraVisibility >= 0 ? 0.50 : 0.0)
+        let lidarReading = SensorReading(visibility: lidarVisibility,
+                                         score: lidarVisibility >= 0 ? 0.75 : 0.0)
+
+        // Camera is useful as a fog *corroborator*, not as a "clear" indicator.
+        // Normal indoor rooms always score clear on camera (high contrast, good saturation).
+        // Only let camera contribute when it is actually detecting fog-like conditions
+        // (visibility < 30 m).  This prevents it from locking out real LiDAR fog readings.
+        let camFogScore: Double = (cameraVisibility >= 0 && cameraVisibility < 30) ? 0.40 : 0.0
+        let cameraReading = SensorReading(visibility: cameraVisibility, score: camFogScore)
 
         let fused = fusionEngine.update(lidar: lidarReading, camera: cameraReading)
 
@@ -252,12 +258,20 @@ extension LiDARManager: ARSessionDelegate {
 
         let rawRatio = Double(highConf) / Double(validTotal)
 
-        // Exponential moving average — weights old value 60 %, new value 40 %.
-        // Prevents a brief obstacle encounter from spiking the reading.
-        smoothedRatio = smoothedRatio * 0.6 + rawRatio * 0.4
+        // Asymmetric EMA:
+        //  • Fast (α=0.5) when ratio drops  → fog detected quickly (safety-first)
+        //  • Slow (α=0.2) when ratio rises  → clearing confirmed gradually
+        // First frame: seed directly from measurement, no warm-up bias.
+        if smoothedRatio == nil {
+            smoothedRatio = rawRatio
+        } else {
+            let α = rawRatio < smoothedRatio! ? 0.5 : 0.2
+            smoothedRatio = smoothedRatio! * (1 - α) + rawRatio * α
+        }
+        let sr = smoothedRatio!
 
         let vis: Double = {
-            switch smoothedRatio {
+            switch sr {
             case 0.65...:      return 100.0
             case 0.40..<0.65:  return  22.0
             case 0.20..<0.40:  return  10.0

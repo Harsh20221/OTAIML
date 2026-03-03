@@ -400,6 +400,9 @@
 				DEVELOPMENT_TEAM = 2K4A2KYDVL;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "OTAIML uses Bluetooth to share your speed and heading with nearby devices for fog detection.";
+				INFOPLIST_KEY_NSBluetoothPeripheralUsageDescription = "OTAIML uses Bluetooth to broadcast your speed and heading to nearby devices.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "OTAIML uses your location to measure your speed and heading for fog detection.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -432,6 +435,9 @@
 				DEVELOPMENT_TEAM = 2K4A2KYDVL;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "OTAIML uses Bluetooth to share your speed and heading with nearby devices for fog detection.";
+				INFOPLIST_KEY_NSBluetoothPeripheralUsageDescription = "OTAIML uses Bluetooth to broadcast your speed and heading to nearby devices.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "OTAIML uses your location to measure your speed and heading for fog detection.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

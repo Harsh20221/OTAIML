@@ -105,8 +105,11 @@ class LiDARManager: NSObject, ObservableObject {
     private var session: ARSession?
     private var frameSkipCounter = 0
     /// EMA of the LiDAR high-confidence ratio.
-    /// nil = not yet initialised; first real frame sets it directly (no startup bias).
+    /// nil = not yet seeded; seeded from the average of the first 3 good .normal frames.
     private var smoothedRatio: Double? = nil
+    /// Accumulates the first N post-lock frames before seeding smoothedRatio.
+    private var warmupRatios: [Double] = []
+    private let warmupCount = 3
 
     // MARK: Combine subscriptions
     private var cancellables = Set<AnyCancellable>()
@@ -161,10 +164,14 @@ class LiDARManager: NSObject, ObservableObject {
 
         // Camera is useful as a fog *corroborator*, not as a "clear" indicator.
         // Normal indoor rooms always score clear on camera (high contrast, good saturation).
-        // Only let camera contribute when it is actually detecting fog-like conditions
-        // (visibility < 30 m).  This prevents it from locking out real LiDAR fog readings.
-        let camFogScore: Double = (cameraVisibility >= 0 && cameraVisibility < 30) ? 0.40 : 0.0
-        let cameraReading = SensorReading(visibility: cameraVisibility, score: camFogScore)
+        // When camera reports clear (≥ 30 m) we mark it as *unavailable* (visibility: -1)
+        // so the fusion engine uses LiDAR alone — this stops the 100 m ghost from
+        // diluting a real Dense/VeryDense LiDAR reading via the weighted average.
+        let cameraIsFoggy = cameraVisibility >= 0 && cameraVisibility < 30
+        let cameraReading = SensorReading(
+            visibility: cameraIsFoggy ? cameraVisibility : -1,
+            score:      cameraIsFoggy ? 0.40 : 0.0
+        )
 
         let fused = fusionEngine.update(lidar: lidarReading, camera: cameraReading)
 
@@ -185,6 +192,10 @@ extension LiDARManager: ARSessionDelegate {
         frameSkipCounter += 1
         guard frameSkipCounter % 30 == 0,
               let depthData = frame.sceneDepth else { return }
+        // Only analyse depth once ARKit has a stable tracking lock.
+        // Before this point confidence values are unreliable and would
+        // seed smoothedRatio with a false "Very Dense" reading.
+        guard case .normal = frame.camera.trackingState else { return }
         analyzeDepth(depthData)
     }
 
@@ -258,15 +269,18 @@ extension LiDARManager: ARSessionDelegate {
 
         let rawRatio = Double(highConf) / Double(validTotal)
 
-        // Asymmetric EMA:
-        //  • Fast (α=0.5) when ratio drops  → fog detected quickly (safety-first)
-        //  • Slow (α=0.2) when ratio rises  → clearing confirmed gradually
-        // First frame: seed directly from measurement, no warm-up bias.
+        // Symmetric EMA (α = 0.35 new, 0.65 old).
+        // We buffer the first 3 post-lock frames and seed from their average;
+        // this avoids locking onto a single jittery first frame.
+        // During the warmup window lidarVisibility stays -1 and the fusion
+        // falls back to camera-only (which shows Clear for a clear room).
         if smoothedRatio == nil {
-            smoothedRatio = rawRatio
+            warmupRatios.append(rawRatio)
+            guard warmupRatios.count >= warmupCount else { return }
+            smoothedRatio = warmupRatios.reduce(0, +) / Double(warmupRatios.count)
+            warmupRatios.removeAll()
         } else {
-            let α = rawRatio < smoothedRatio! ? 0.5 : 0.2
-            smoothedRatio = smoothedRatio! * (1 - α) + rawRatio * α
+            smoothedRatio = smoothedRatio! * 0.65 + rawRatio * 0.35
         }
         let sr = smoothedRatio!
 

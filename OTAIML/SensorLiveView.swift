@@ -49,7 +49,7 @@ struct DepthHeatmapView: View {
             Color.black
 
             if let cg = image {
-                Image(decorative: cg, scale: 1, orientation: .up)
+                Image(decorative: cg, scale: 1, orientation: .right)
                     .resizable()
                     .interpolation(.low)    // keep pixelated look — it's a depth map
                     .scaledToFill()
@@ -176,7 +176,7 @@ struct SensorFeedCard: View {
                             }
                         }
                     }
-                    .frame(height: 160)
+                    .frame(height: 240)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .overlay(sensorTag("CAMERA", .blue),   alignment: .topLeading)
                     .overlay(scoreTag(String(format: "%.2f", lidar.cameraScore)), alignment: .bottomTrailing)
@@ -193,7 +193,7 @@ struct SensorFeedCard: View {
                     DepthHeatmapView(image:    lidar.depthImage,
                                      fogLevel: lidar.fogLevel,
                                      isReady:  lidar.isAvailable)
-                        .frame(height: 160)
+                        .frame(height: 240)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .overlay(sensorTag("LiDAR", .purple), alignment: .topLeading)
 

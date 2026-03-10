@@ -298,3 +298,11 @@ final class FogFusionEngine: ObservableObject {
         return sqrt(-2.0 * log(u1)) * cos(2.0 * .pi * u2)
     }
 }
+///?Why These 3 Algorithms Were Chosen
+/* The selection represents three fundamentally different optimization paradigms that complement each other's weaknesses:
+Adaptive Simulated Annealing (ASA) was chosen for its global search capability and robustness to noisy sensor data. Fog detection inherently involves noisy measurements, and ASA's stochastic acceptance of worse solutions helps escape local optima that could trap other algorithms. The adaptive temperature and step size make it particularly suited for dynamic environments where sensor reliability changes.
+
+Particle Swarm Optimization (PSO) provides population-based exploration with multiple particles simultaneously exploring different regions of the parameter space. This is crucial when sensor readings disagree significantly - PSO can maintain multiple hypotheses about the optimal sensor weighting until one proves superior. The social intelligence aspect helps it converge faster than pure random search.
+Gradient Descent + Momentum (GDM) serves as the fast convergence specialist. When sensors are providing consistent, reliable data, GDM can quickly fine-tune weights to the optimal values. The momentum component helps it escape shallow local minima while maintaining computational efficiency.
+
+The ensemble approach with inverse-energy weighting creates a "survival of the fittest" dynamic - whichever algorithm is performing best at any moment dominates the output, while still allowing others to contribute and potentially take over if conditions change. */

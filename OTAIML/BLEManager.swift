@@ -1,5 +1,5 @@
-//
-//  BLEManager.swift
+//?
+//?  BLEManager.swift
 //  OTAIML
 //
 //  Full-duplex BLE — ONE connection carries data in BOTH directions.
@@ -15,7 +15,11 @@
 //  │                                                                    │
 //  │ Result: one BLE link, both directions. No reverse-connection.     │
 //  └────────────────────────────────────────────────────────────────────┘
-//
+//?---In simpler words ---There are 2 tIMERS ,Both timers fire every 0.2 seconds, independently, in opposite directions.
+//?One-liner summary
+//?Your outbox broadcasts to whoever is listening.
+//?Their outbox is your inbox — you write your data into it, and they read it out.
+//?No second connection. No waiting for turns. Both sides transmit continuously and simultaneou
 //  Service UUID     : A1B2C3D4-E5F6-7890-ABCD-EF1234567890
 //  Notify Char UUID : A1B2C3D4-E5F6-7890-ABCD-EF1234567891 (peripheral→central)
 //  Write  Char UUID : A1B2C3D4-E5F6-7890-ABCD-EF1234567892 (central→peripheral)

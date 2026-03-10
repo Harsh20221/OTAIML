@@ -101,3 +101,27 @@ extension LocationManager: CLLocationManagerDelegate {
         // Silently ignore – expected on Simulator or without GPS
     }
 }
+//*This code is basically a GPS and compass manager for the fog detection app. Think of it as the part that knows where you are, how fast you're moving, and which direction you're facing.
+
+//*What It Does
+//?This is like having a digital dashboard in your car - it shows your speed, location (latitude/longitude), and compass direction. The app needs this information because fog conditions can vary by location and it helps other nearby devices know where you are when sharing fog data over Bluetooth.
+
+//*The Main Parts
+//?Published Variables - These are like the display screens on your dashboard that automatically update:
+//?speed - How fast you're moving in meters per second heading - Which compass direction you're facing (0-360 degrees) latitude/longitude - Your exact position on Earth authorizationStatus - Whether you've given the app permission to use GPS Permission Handling - Just like how apps ask "Can this app use your location?", this code manages that permission and automatically starts tracking once you say yes.
+
+//*How It Works
+//#Setup Phase: When the app starts, it asks iOS for the most accurate GPS possible (like navigation-grade accuracy) and says "tell me about every little movement or direction change."
+
+//?Getting Your Location: Every time you move, iOS sends a location update. The code is smart about this - it knows that sometimes you can get your position but not your speed (like when you're indoors), so it handles both cases gracefully.
+
+///Getting Your Direction: The compass part works separately and tells you which way you're facing. It accepts readings even when the compass isn't perfectly calibrated, because an approximate direction is better than no direction.
+
+//!Smart Speed Handling: Here's the clever part - GPS speed can be unreliable indoors or when stationary. So the code shows "0 km/h" when you're not moving or when GPS can't determine speed, rather than showing confusing negative numbers or error messages.
+
+//*Why It's Built This Way
+//?The code automatically starts tracking when you grant permission, so you don't have to remember to turn anything on. It also updates the user interface instantly because it runs on the "main thread" (think of this as the main highway that connects to your screen).
+
+//?It's designed to fail gracefully - if GPS isn't working (like on the iPhone Simulator), it just quietly continues without crashing or showing error messages.
+
+//?Conclusion: This is the part of the app that knows where you are and how you're moving, which it needs to share fog information with other nearby devices and to understand how fog conditions relate to your location.

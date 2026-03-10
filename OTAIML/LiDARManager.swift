@@ -380,3 +380,29 @@ extension LiDARManager: ARSessionDelegate {
     @inline(__always) private func jClip(_ v: Float) -> Float { max(0, min(1, v)) }
     @inline(__always) private func jByte(_ v: Float) -> UInt8 { UInt8(max(0, min(255, v * 255))) }
 }
+
+//*EXPLANATION---
+// ?This code implements the core sensor management system that orchestrates LiDAR and camera-based fog detection, serving as the central coordinator between multiple subsystems. The LiDARManager represents a sophisticated approach to multi-sensor fusion for environmental sensing, combining hardware-specific capabilities with intelligent fallback mechanisms.
+//*Sensor Architecture and Hardware Detection
+//?The system intelligently adapts to available hardware by detecting LiDAR capability through ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth). On LiDAR-equipped devices (iPhone 12 Pro+, iPad Pro 2020+), it uses ARKit for both depth sensing and camera access. On devices without LiDAR, it gracefully falls back to AVFoundation for camera-only analysis. This dual-path architecture ensures wide device compatibility while maximizing sensor utilization when premium hardware is available.
+
+//*Critical Hardware Exclusivity Management
+//?A key implementation detail is the careful management of camera access exclusivity. The code explicitly prevents ARKit and AVFoundation from competing for camera resources, which would result in a black feed from AVFoundation. When LiDAR is available, ARKit gets exclusive camera access, and the camera frames from ARFrame.capturedImage are fed to the CameraFogAnalyzer. This architectural decision reflects deep understanding of iOS camera subsystem limitations and ensures reliable operation across different hardware configurations.
+
+//*LiDAR Depth Analysis Algorithm
+//?The LiDAR fog detection algorithm is based on confidence ratio analysis rather than raw depth measurements. It samples the center 60% of the depth map to avoid edge artifacts from device body occlusion or hand interference. The key insight is that fog (fine water droplets) scatters infrared light, causing the LiDAR to return low-confidence measurements even when objects are present. The algorithm counts pixels with medium-to-high confidence (≥1) and computes a ratio that drops toward zero as fog density increases.
+
+//*Temporal Smoothing and Startup Stabilization
+//?The system employs a sophisticated warmup mechanism to ensure stable readings. During the first three frames after ARKit achieves .normal tracking state, it collects raw confidence ratios without updating the fog estimate. The smoothed ratio is then seeded from the average of these initial readings, preventing lock-onto a single noisy frame. Subsequent updates use exponential moving average (α=0.35) to balance responsiveness with stability, while checking that sufficient pixels are in the measurable range (>14% of sampled area) to avoid false readings when the device is obstructed.
+
+//*Intelligent Camera Integration Strategy
+//?The fusion strategy cleverly acknowledges the limitations of camera-based fog detection in indoor environments. Normal indoor rooms with good lighting naturally produce high contrast and saturation, causing camera analysis to report "clear" conditions even when no actual atmospheric visibility assessment is meaningful. The system addresses this by treating camera readings ≥30m visibility as "unavailable" (-1), effectively using the camera only as a fog corroborator rather than a clear-condition indicator. This prevents camera false-positives from diluting genuine LiDAR fog detections.
+
+//*Real-Time Performance Optimization
+//?Performance optimization is achieved through intelligent throttling at multiple levels. ARKit delivers frames at 60fps, but LiDAR depth analysis is throttled to ~2Hz (every 30th frame) while camera analysis runs at ~5Hz (internally throttled in CameraFogAnalyzer). The depth visualization system generates downsampled thumbnails (128×96) using stride-based sampling while the pixel buffers are locked, minimizing memory allocation and processing overhead while maintaining visual quality for user feedback.
+
+//*Comprehensive Data Flow and State Management
+//?The system uses Combine publishers to create a reactive data flow where camera updates automatically trigger fusion engine updates through the cameraAnalyzer.$visibilityRange subscription. Multiple @Published properties expose both final results and intermediate algorithm states for debugging and UI visualization. The fusion engine weights (wLidar, wCamera) and algorithm contributions (asaContrib, psoContrib, gdContrib) provide real-time insight into which sensors and algorithms are dominating the final fog assessment, enabling both development debugging and user transparency.
+
+//*Jet Colormap Visualization
+//?The depth visualization system implements a standard jet colormap that maps depth ranges (0.35m to 20m) to colors (blue to red), with low-confidence pixels dimmed to 40% brightness. This provides intuitive visual feedback where users can immediately see both distance information and confidence levels. The piecewise linear jet approximation is computationally efficient while maintaining the familiar scientific visualization aesthetic that makes depth data immediately interpretable.

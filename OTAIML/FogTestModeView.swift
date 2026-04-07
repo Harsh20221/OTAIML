@@ -20,6 +20,7 @@ struct FogTestRunRecord: Identifiable {
     let fusedClass: String
     let simulatedLidarMetres: Double
     let fusedVisibility: Double
+    let fusionConfidence: Double
     let fusionLatencyMs: Double
     let classificationLatencyMs: Double
 
@@ -48,6 +49,7 @@ final class FogTestModeViewModel: ObservableObject {
 
     @Published var fusedVisibility: Double = -1
     @Published var fusedFogLevel: FogLevel = .unavailable
+    @Published var fusionConfidence: Double = 0.0
     @Published var wLidar: Double = 0.5
     @Published var wCamera: Double = 0.5
     @Published var asaContrib: Double = 0
@@ -118,7 +120,7 @@ final class FogTestModeViewModel: ObservableObject {
 
         let iso = ISO8601DateFormatter()
         var rows: [String] = [
-            "timestamp,image_name,selected_algorithm,camera_class,fused_class,simulated_lidar_m,fused_visibility_m,fusion_latency_ms,classification_latency_ms,total_latency_ms"
+            "timestamp,image_name,selected_algorithm,camera_class,fused_class,simulated_lidar_m,fused_visibility_m,fusion_confidence,fusion_latency_ms,classification_latency_ms,total_latency_ms"
         ]
 
         for run in runLog {
@@ -130,6 +132,7 @@ final class FogTestModeViewModel: ObservableObject {
                 csvEscape(run.fusedClass),
                 String(format: "%.3f", run.simulatedLidarMetres),
                 String(format: "%.3f", run.fusedVisibility),
+                String(format: "%.3f", run.fusionConfidence),
                 String(format: "%.3f", run.fusionLatencyMs),
                 String(format: "%.3f", run.classificationLatencyMs),
                 String(format: "%.3f", run.totalLatencyMs)
@@ -160,6 +163,7 @@ final class FogTestModeViewModel: ObservableObject {
                 fusedClass: fusedDisplayLabel,
                 simulatedLidarMetres: simulatedLidarEnabled ? simulatedLidarVisibility : -1,
                 fusedVisibility: fusedVisibility,
+                fusionConfidence: fusionConfidence,
                 fusionLatencyMs: fusionLatencyMs,
                 classificationLatencyMs: lastClassificationLatencyMs
             )
@@ -190,6 +194,7 @@ final class FogTestModeViewModel: ObservableObject {
 
         fusedVisibility = engine.fusedVisibility
         fusedFogLevel = engine.fusedFogLevel
+        fusionConfidence = engine.fusionConfidence
         wLidar = engine.wLidar
         wCamera = engine.wCamera
         asaContrib = engine.asaContrib
@@ -331,6 +336,7 @@ struct FogTestModeView: View {
                     MetricLine(label: "Camera Class", value: assessment.severityLabel)
                     MetricLine(label: "Clarity Score", value: String(format: "%.2f", assessment.clarityScore))
                     MetricLine(label: "Classifier Confidence", value: String(format: "%.0f%%", assessment.confidence * 100))
+                    MetricLine(label: "Fusion Confidence", value: String(format: "%.0f%%", model.fusionConfidence * 100))
                     MetricLine(label: "Near Lens Haze", value: String(format: "%.0f%%", assessment.nearLensHaze * 100))
                 }
                 .padding(12)
@@ -386,6 +392,8 @@ struct FogTestModeView: View {
                                                                  : "Off")
                     MetricLine(label: "Latest Fused Visibility",
                                value: String(format: "%.1f m", latest.fusedVisibility))
+                                        MetricLine(label: "Latest Fusion Confidence",
+                                                             value: String(format: "%.0f%%", latest.fusionConfidence * 100))
                     MetricLine(label: "Latest Total Latency",
                                value: String(format: "%.2f ms", latest.totalLatencyMs))
                 }

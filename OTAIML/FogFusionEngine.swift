@@ -122,6 +122,7 @@ final class FogFusionEngine: ObservableObject {
     @Published var gdContrib:    Double = 1.0 / 3.0
     @Published var aStarContrib: Double = 0.0
     @Published var gaContrib:    Double = 0.0
+    @Published var fusionConfidence: Double = 0.0
     @Published var dominantAlgo: String = "Ensemble"
 
     // MARK: – ASA state
@@ -257,6 +258,12 @@ final class FogFusionEngine: ObservableObject {
         gdContrib = wGD
         aStarContrib = 0.0
         gaContrib = wGA
+        fusionConfidence = computeFusionConfidence(
+            fused: fusedFinal,
+            lidar: lidar,
+            camera: camera,
+            algorithmWeights: [wASA, wPSO, wGD, wGA]
+        )
         dominantAlgo = dominant
 
         return fusedFinal
@@ -511,6 +518,12 @@ final class FogFusionEngine: ObservableObject {
         gdContrib = wGD
         aStarContrib = wAStar
         gaContrib = wGA
+        fusionConfidence = computeFusionConfidence(
+            fused: fusedFinal,
+            lidar: lidar,
+            camera: camera,
+            algorithmWeights: [wASA, wPSO, wGD, wAStar, wGA]
+        )
         dominantAlgo = dominant
 
         return fusedFinal
@@ -785,6 +798,37 @@ final class FogFusionEngine: ObservableObject {
             normalized[name] = value / sum
         }
         return normalized
+    }
+
+    private func computeFusionConfidence(fused: Double,
+                                         lidar: SensorReading,
+                                         camera: SensorReading,
+                                         algorithmWeights: [Double]) -> Double {
+        let fitConfidence = exp(-4.0 * energy(fused: fused, lidar: lidar, camera: camera))
+
+        let lidarAvailable = lidar.visibility >= 0
+        let cameraAvailable = camera.visibility >= 0
+        let agreementConfidence: Double
+        if lidarAvailable && cameraAvailable {
+            let diff = abs(lidar.visibility - camera.visibility)
+            agreementConfidence = 1.0 - min(1.0, diff / 80.0)
+        } else if lidarAvailable || cameraAvailable {
+            // Single-sensor runs (e.g., camera-only) should still report high
+            // confidence when fit is strong.
+            agreementConfidence = 0.92
+        } else {
+            agreementConfidence = 0.50
+        }
+
+        let sorted = algorithmWeights
+            .filter { $0 > 1e-9 }
+            .sorted(by: >)
+        let top = sorted.first ?? 0.0
+        let second = sorted.dropFirst().first ?? 0.0
+        let consensusConfidence = min(1.0, max(0.0, 0.65 * top + 0.35 * (top - second)))
+
+        let confidence = 0.55 * fitConfidence + 0.25 * agreementConfidence + 0.20 * consensusConfidence
+        return min(1.0, max(0.0, confidence))
     }
 
     private func weightedTheta(asa: Double,

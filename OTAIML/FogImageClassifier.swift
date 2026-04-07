@@ -172,15 +172,26 @@ enum FogImageClassifier {
     }
 
     private static func mapScoreToVisibility(_ score: Double) -> Double {
-        switch score {
-        case 0.86...: return 100.0
-        case 0.70..<0.86: return 22.0
-        // Expanded moderate bands to improve camera-only separation.
-        case 0.52..<0.70: return 14.0
-        case 0.22..<0.52: return 8.0
-        case 0.12..<0.22: return 3.5
-        default: return 1.0
-        }
+        // Piecewise-linear mapping avoids hard quantization so nearby images
+        // produce nearby visibility values instead of snapping to fixed points.
+        let s = min(1.0, max(0.0, score))
+
+        if s >= 0.86 { return 100.0 }
+        if s >= 0.70 { return lerp(x: s, x0: 0.70, y0: 22.0, x1: 0.86, y1: 100.0) }
+        if s >= 0.52 { return lerp(x: s, x0: 0.52, y0: 14.0, x1: 0.70, y1: 22.0) }
+        if s >= 0.22 { return lerp(x: s, x0: 0.22, y0: 8.0,  x1: 0.52, y1: 14.0) }
+        if s >= 0.12 { return lerp(x: s, x0: 0.12, y0: 3.5,  x1: 0.22, y1: 8.0) }
+        return lerp(x: s, x0: 0.0,  y0: 1.0,  x1: 0.12, y1: 3.5)
+    }
+
+    private static func lerp(x: Double,
+                             x0: Double,
+                             y0: Double,
+                             x1: Double,
+                             y1: Double) -> Double {
+        guard x1 > x0 else { return y0 }
+        let t = min(1.0, max(0.0, (x - x0) / (x1 - x0)))
+        return y0 + t * (y1 - y0)
     }
 
     private static func severityLabel(for level: FogLevel) -> String {

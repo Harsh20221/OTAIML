@@ -16,7 +16,9 @@ struct FogTestRunRecord: Identifiable {
     let timestamp: Date
     let imageName: String
     let selectedAlgorithm: String
-    let predictedClass: String
+    let cameraClass: String
+    let fusedClass: String
+    let simulatedLidarMetres: Double
     let fusedVisibility: Double
     let fusionLatencyMs: Double
     let classificationLatencyMs: Double
@@ -50,6 +52,7 @@ final class FogTestModeViewModel: ObservableObject {
     @Published var gdContrib: Double = 0
     @Published var aStarContrib: Double = 0
     @Published var dominantAlgo: String = "Ensemble"
+    @Published var fusedSeverityLabel: String = "Unavailable"
     @Published var currentImageName: String = "Unlabeled"
     @Published var lastFusionLatencyMs: Double = 0
     @Published var lastClassificationLatencyMs: Double = 0
@@ -112,7 +115,7 @@ final class FogTestModeViewModel: ObservableObject {
 
         let iso = ISO8601DateFormatter()
         var rows: [String] = [
-            "timestamp,image_name,selected_algorithm,predicted_class,fused_visibility_m,fusion_latency_ms,classification_latency_ms,total_latency_ms"
+            "timestamp,image_name,selected_algorithm,camera_class,fused_class,simulated_lidar_m,fused_visibility_m,fusion_latency_ms,classification_latency_ms,total_latency_ms"
         ]
 
         for run in runLog {
@@ -120,7 +123,9 @@ final class FogTestModeViewModel: ObservableObject {
                 csvEscape(iso.string(from: run.timestamp)),
                 csvEscape(run.imageName),
                 csvEscape(run.selectedAlgorithm),
-                csvEscape(run.predictedClass),
+                csvEscape(run.cameraClass),
+                csvEscape(run.fusedClass),
+                String(format: "%.3f", run.simulatedLidarMetres),
                 String(format: "%.3f", run.fusedVisibility),
                 String(format: "%.3f", run.fusionLatencyMs),
                 String(format: "%.3f", run.classificationLatencyMs),
@@ -148,7 +153,9 @@ final class FogTestModeViewModel: ObservableObject {
                 timestamp: Date(),
                 imageName: currentImageName,
                 selectedAlgorithm: selectedAlgorithm.rawValue,
-                predictedClass: assessment.severityLabel,
+                cameraClass: assessment.severityLabel,
+                fusedClass: fusedSeverityLabel,
+                simulatedLidarMetres: simulatedLidarVisibility,
                 fusedVisibility: fusedVisibility,
                 fusionLatencyMs: fusionLatencyMs,
                 classificationLatencyMs: lastClassificationLatencyMs
@@ -157,14 +164,19 @@ final class FogTestModeViewModel: ObservableObject {
     }
 
     private func recomputeFusion() -> Double {
-        let lidarReading = SensorReading(visibility: simulatedLidarVisibility, score: 0.80)
+        let lidarReading = SensorReading(visibility: simulatedLidarVisibility, score: 1.00)
 
         let cameraVisibility = assessment?.visibilityMetres ?? -1
-        let cameraConfidence = assessment.map { max(0.35, $0.confidence) } ?? 0.0
+        let cameraConfidence = assessment.map { max(0.30, min(0.80, $0.confidence)) } ?? 0.0
         let cameraReading = SensorReading(visibility: cameraVisibility, score: cameraConfidence)
 
         let start = DispatchTime.now()
-        _ = engine.update(lidar: lidarReading, camera: cameraReading, mode: selectedAlgorithm)
+        // Perform a short inner loop so slider/algorithm changes are reflected
+        // immediately in test outputs without requiring multiple manual runs.
+        let settleIterations = 6
+        for _ in 0..<settleIterations {
+            _ = engine.update(lidar: lidarReading, camera: cameraReading, mode: selectedAlgorithm)
+        }
         let elapsedNs = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
         let fusionMs = Double(elapsedNs) / 1_000_000.0
         lastFusionLatencyMs = fusionMs
@@ -172,6 +184,7 @@ final class FogTestModeViewModel: ObservableObject {
 
         fusedVisibility = engine.fusedVisibility
         fusedFogLevel = engine.fusedFogLevel
+        fusedSeverityLabel = severityLabel(for: fusedFogLevel)
         wLidar = engine.wLidar
         wCamera = engine.wCamera
         asaContrib = engine.asaContrib
@@ -185,6 +198,19 @@ final class FogTestModeViewModel: ObservableObject {
     private func csvEscape(_ value: String) -> String {
         let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
         return "\"\(escaped)\""
+    }
+
+    private func severityLabel(for level: FogLevel) -> String {
+        switch level {
+        case .clear, .light:
+            return "Lightly Foggy"
+        case .moderate:
+            return "Moderately Foggy"
+        case .dense, .veryDense:
+            return "Highly Foggy"
+        case .unavailable:
+            return "Unavailable"
+        }
     }
 }
 
@@ -288,38 +314,6 @@ struct FogTestModeView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Fusion Output", systemImage: "waveform.path.ecg")
-                        .font(.subheadline.bold())
-                    Spacer()
-                    Text(model.dominantAlgo)
-                        .font(.caption.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.indigo.opacity(0.15))
-                        .foregroundStyle(.indigo)
-                        .clipShape(Capsule())
-                }
-
-                MetricLine(label: "Fused Fog", value: model.fusedFogLevel.label)
-                MetricLine(label: "Fused Visibility", value: String(format: "%.1f m", model.fusedVisibility))
-                MetricLine(label: "Fusion Latency", value: String(format: "%.2f ms", model.lastFusionLatencyMs))
-                MetricLine(label: "Classify Latency", value: String(format: "%.2f ms", model.lastClassificationLatencyMs))
-                MetricLine(label: "Weight LiDAR / Camera",
-                           value: String(format: "%.0f%% / %.0f%%", model.wLidar * 100, model.wCamera * 100))
-
-                Divider().padding(.vertical, 2)
-
-                MetricLine(label: "ASA", value: String(format: "%.0f%%", model.asaContrib * 100))
-                MetricLine(label: "PSO", value: String(format: "%.0f%%", model.psoContrib * 100))
-                MetricLine(label: "GD", value: String(format: "%.0f%%", model.gdContrib * 100))
-                MetricLine(label: "A*", value: String(format: "%.0f%%", model.aStarContrib * 100))
-            }
-            .padding(12)
-            .background(.regularMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Button {
@@ -349,11 +343,19 @@ struct FogTestModeView: View {
 
                 MetricLine(label: "Image", value: model.currentImageName)
                 MetricLine(label: "Logged Runs", value: "\(model.runLog.count)")
+                MetricLine(label: "Current Fused Class", value: model.fusedSeverityLabel)
+                MetricLine(label: "Current Fused Visibility",
+                           value: String(format: "%.1f m", model.fusedVisibility))
+                MetricLine(label: "Current Sim LiDAR",
+                           value: String(format: "%.1f m", model.simulatedLidarVisibility))
 
                 if let latest = model.runLog.last {
                     Divider().padding(.vertical, 2)
                     MetricLine(label: "Latest Algorithm", value: latest.selectedAlgorithm)
-                    MetricLine(label: "Latest Class", value: latest.predictedClass)
+                    MetricLine(label: "Latest Camera Class", value: latest.cameraClass)
+                    MetricLine(label: "Latest Fused Class", value: latest.fusedClass)
+                    MetricLine(label: "Latest Sim LiDAR",
+                               value: String(format: "%.1f m", latest.simulatedLidarMetres))
                     MetricLine(label: "Latest Fused Visibility",
                                value: String(format: "%.1f m", latest.fusedVisibility))
                     MetricLine(label: "Latest Total Latency",

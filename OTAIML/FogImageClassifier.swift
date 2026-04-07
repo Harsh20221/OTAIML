@@ -171,22 +171,21 @@ enum FogImageClassifier {
 
     private static func mapScoreToVisibility(_ score: Double) -> Double {
         switch score {
-        case 0.84...: return 100.0
-        case 0.62..<0.84: return 22.0
-        case 0.42..<0.62: return 10.0
-        case 0.24..<0.42: return 3.5
+        case 0.86...: return 100.0
+        case 0.70..<0.86: return 22.0
+        case 0.52..<0.70: return 14.0
+        case 0.34..<0.52: return 8.0
+        case 0.22..<0.34: return 3.5
         default: return 1.0
         }
     }
 
     private static func severityLabel(for level: FogLevel) -> String {
         switch level {
-        case .clear:
-            return "Clear"
-        case .light:
-            return "Light Fog"
+        case .clear, .light:
+            return "Lightly Foggy"
         case .moderate:
-            return "Moderate Fog"
+            return "Moderately Foggy"
         case .dense, .veryDense:
             return "Highly Foggy"
         case .unavailable:

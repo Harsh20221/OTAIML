@@ -52,6 +52,12 @@ enum FusionAlgorithmMode: String, CaseIterable, Identifiable {
     case pso = "PSO"
     case gd = "GD+Momentum"
     case aStar = "A* Search"
+    case asaPso = "ASA + PSO"
+    case asaPsoAStarGdEqual = "ASA + PSO + A* + GD (Equal)"
+    case ensembleAsa = "Ensemble + ASA"
+    case psoAStar = "PSO + A*"
+    case asaGd = "ASA + GD"
+    case consensusTop2 = "Consensus Top-2"
 
     var id: String { rawValue }
 
@@ -62,6 +68,12 @@ enum FusionAlgorithmMode: String, CaseIterable, Identifiable {
         case .pso: return "PSO"
         case .gd: return "GD"
         case .aStar: return "A*"
+        case .asaPso: return "ASA+PSO"
+        case .asaPsoAStarGdEqual: return "4-Way Equal"
+        case .ensembleAsa: return "Ens+ASA"
+        case .psoAStar: return "PSO+A*"
+        case .asaGd: return "ASA+GD"
+        case .consensusTop2: return "Top-2"
         }
     }
 }
@@ -168,8 +180,6 @@ final class FogFusionEngine: ObservableObject {
     func update(lidar: SensorReading,
                 camera: SensorReading,
                 mode: FusionAlgorithmMode = .ensemble) -> Double {
-
-        let finalTheta: (Double, Double)
         var wASA = 0.0
         var wPSO = 0.0
         var wGD = 0.0
@@ -182,60 +192,155 @@ final class FogFusionEngine: ObservableObject {
             let psoVis = stepPSO(lidar: lidar, camera: camera)
             let gdVis = stepGD(lidar: lidar, camera: camera)
             let aStarVis = stepAStar(lidar: lidar, camera: camera)
-
-            // ── Inverse-energy ensemble weights ──────────────────────────
-            let k = 8.0
-            let wa = exp(-k * energy(fused: asaVis,   lidar: lidar, camera: camera))
-            let wp = exp(-k * energy(fused: psoVis,   lidar: lidar, camera: camera))
-            let wg = exp(-k * energy(fused: gdVis,    lidar: lidar, camera: camera))
-            let wx = exp(-k * energy(fused: aStarVis, lidar: lidar, camera: camera))
-            let ws = wa + wp + wg + wx + 1e-12
-
-            wASA = wa / ws
-            wPSO = wp / ws
-            wGD = wg / ws
-            wAStar = wx / ws
-
-            finalTheta = (
-                wASA * asaTheta.0 + wPSO * psoGlobalBest.0 + wGD * gdTheta.0 + wAStar * aStarTheta.0,
-                wASA * asaTheta.1 + wPSO * psoGlobalBest.1 + wGD * gdTheta.1 + wAStar * aStarTheta.1
+            let weights = inverseEnergyWeights(
+                items: [
+                    ("ASA", asaVis),
+                    ("PSO", psoVis),
+                    ("GD", gdVis),
+                    ("A*", aStarVis)
+                ],
+                lidar: lidar,
+                camera: camera
             )
+            wASA = weights["ASA"] ?? 0.0
+            wPSO = weights["PSO"] ?? 0.0
+            wGD = weights["GD"] ?? 0.0
+            wAStar = weights["A*"] ?? 0.0
 
         case .asa:
             _ = stepASA(lidar: lidar, camera: camera)
-            finalTheta = asaTheta
             wASA = 1.0
 
         case .pso:
             _ = stepPSO(lidar: lidar, camera: camera)
-            finalTheta = psoGlobalBest
             wPSO = 1.0
 
         case .gd:
             _ = stepGD(lidar: lidar, camera: camera)
-            finalTheta = gdTheta
             wGD = 1.0
 
         case .aStar:
             _ = stepAStar(lidar: lidar, camera: camera)
-            finalTheta = aStarTheta
             wAStar = 1.0
+
+        case .asaPso:
+            let asaVis = stepASA(lidar: lidar, camera: camera)
+            let psoVis = stepPSO(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [("ASA", asaVis), ("PSO", psoVis)],
+                lidar: lidar,
+                camera: camera
+            )
+            wASA = weights["ASA"] ?? 0.0
+            wPSO = weights["PSO"] ?? 0.0
+
+        case .asaPsoAStarGdEqual:
+            _ = stepASA(lidar: lidar, camera: camera)
+            _ = stepPSO(lidar: lidar, camera: camera)
+            _ = stepAStar(lidar: lidar, camera: camera)
+            _ = stepGD(lidar: lidar, camera: camera)
+            wASA = 0.25
+            wPSO = 0.25
+            wGD = 0.25
+            wAStar = 0.25
+
+        case .ensembleAsa:
+            let asaVis = stepASA(lidar: lidar, camera: camera)
+            let psoVis = stepPSO(lidar: lidar, camera: camera)
+            let gdVis = stepGD(lidar: lidar, camera: camera)
+            let aStarVis = stepAStar(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [
+                    ("ASA", asaVis),
+                    ("PSO", psoVis),
+                    ("GD", gdVis),
+                    ("A*", aStarVis)
+                ],
+                lidar: lidar,
+                camera: camera
+            )
+
+            // Blend 60% ensemble behaviour + 40% ASA bias.
+            wASA = 0.60 * (weights["ASA"] ?? 0.0) + 0.40
+            wPSO = 0.60 * (weights["PSO"] ?? 0.0)
+            wGD = 0.60 * (weights["GD"] ?? 0.0)
+            wAStar = 0.60 * (weights["A*"] ?? 0.0)
+
+        case .psoAStar:
+            let psoVis = stepPSO(lidar: lidar, camera: camera)
+            let aStarVis = stepAStar(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [("PSO", psoVis), ("A*", aStarVis)],
+                lidar: lidar,
+                camera: camera
+            )
+            wPSO = weights["PSO"] ?? 0.0
+            wAStar = weights["A*"] ?? 0.0
+
+        case .asaGd:
+            let asaVis = stepASA(lidar: lidar, camera: camera)
+            let gdVis = stepGD(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [("ASA", asaVis), ("GD", gdVis)],
+                lidar: lidar,
+                camera: camera
+            )
+            wASA = weights["ASA"] ?? 0.0
+            wGD = weights["GD"] ?? 0.0
+
+        case .consensusTop2:
+            let asaVis = stepASA(lidar: lidar, camera: camera)
+            let psoVis = stepPSO(lidar: lidar, camera: camera)
+            let gdVis = stepGD(lidar: lidar, camera: camera)
+            let aStarVis = stepAStar(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [
+                    ("ASA", asaVis),
+                    ("PSO", psoVis),
+                    ("GD", gdVis),
+                    ("A*", aStarVis)
+                ],
+                lidar: lidar,
+                camera: camera
+            )
+            let ordered = weights.sorted { $0.value > $1.value }
+            if ordered.count >= 2 {
+                let s = ordered[0].value + ordered[1].value + 1e-12
+                for (key, value) in ordered.prefix(2) {
+                    let normalized = value / s
+                    switch key {
+                    case "ASA": wASA = normalized
+                    case "PSO": wPSO = normalized
+                    case "GD": wGD = normalized
+                    case "A*": wAStar = normalized
+                    default: break
+                    }
+                }
+            } else {
+                wASA = 0.25
+                wPSO = 0.25
+                wGD = 0.25
+                wAStar = 0.25
+            }
         }
+
+        let finalTheta = weightedTheta(asa: wASA, pso: wPSO, gd: wGD, aStar: wAStar)
 
         let (wLf, wCf) = softmax(finalTheta)
         let fusedFinal = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
         let level = FogLevel.from(visibility: Float(fusedFinal))
 
         let dominant: String
-        if mode == .ensemble {
+        switch mode {
+        case .asa, .pso, .gd, .aStar:
+            dominant = mode.shortName
+        default:
             dominant = [
                 ("ASA", wASA),
                 ("PSO", wPSO),
                 ("GD", wGD),
                 ("A*", wAStar)
             ].max(by: { $0.1 < $1.1 })?.0 ?? "Ensemble"
-        } else {
-            dominant = mode.shortName
         }
 
         // ── Publish ───────────────────────────────────────────────────────
@@ -431,6 +536,33 @@ final class FogFusionEngine: ObservableObject {
         let (wL, wC) = softmax(theta)
         let fused = fusedEstimate(wL: wL, wC: wC, lidar: lidar, camera: camera)
         return energy(fused: fused, lidar: lidar, camera: camera)
+    }
+
+    private func inverseEnergyWeights(items: [(String, Double)],
+                                      lidar: SensorReading,
+                                      camera: SensorReading,
+                                      k: Double = 8.0) -> [String: Double] {
+        var raw: [(String, Double)] = []
+        raw.reserveCapacity(items.count)
+
+        for (name, vis) in items {
+            let e = energy(fused: vis, lidar: lidar, camera: camera)
+            raw.append((name, exp(-k * e)))
+        }
+
+        let sum = raw.reduce(0.0) { $0 + $1.1 } + 1e-12
+        var normalized: [String: Double] = [:]
+        for (name, value) in raw {
+            normalized[name] = value / sum
+        }
+        return normalized
+    }
+
+    private func weightedTheta(asa: Double, pso: Double, gd: Double, aStar: Double) -> (Double, Double) {
+        (
+            asa * asaTheta.0 + pso * psoGlobalBest.0 + gd * gdTheta.0 + aStar * aStarTheta.0,
+            asa * asaTheta.1 + pso * psoGlobalBest.1 + gd * gdTheta.1 + aStar * aStarTheta.1
+        )
     }
 
     private func quantizedKey(_ theta: (Double, Double), step: Double) -> String {

@@ -260,14 +260,13 @@ final class FogTestModeViewModel: ObservableObject {
 
     private func recomputeFusion() -> Double {
         let cameraVisibility = assessment?.visibilityMetres ?? -1
-        let effectiveLidarVisibility = effectiveSimulatedLidarVisibility(cameraVisibility: cameraVisibility)
         let lidarConfidence = simulatedLidarConfidence(cameraVisibility: cameraVisibility)
         let lidarReading = SensorReading(
-            visibility: effectiveLidarVisibility,
+            visibility: simulatedLidarEnabled ? simulatedLidarVisibility : -1,
             score: lidarConfidence
         )
 
-        let cameraConfidence = assessment.map { max(0.82, min(0.98, 0.82 + 0.20 * $0.confidence)) } ?? 0.0
+        let cameraConfidence = assessment.map { max(0.30, min(0.80, $0.confidence)) } ?? 0.0
         let cameraReading = SensorReading(visibility: cameraVisibility, score: cameraConfidence)
 
         let start = DispatchTime.now()
@@ -301,34 +300,15 @@ final class FogTestModeViewModel: ObservableObject {
 
     private func simulatedLidarConfidence(cameraVisibility: Double) -> Double {
         guard simulatedLidarEnabled else { return 0.0 }
-        guard cameraVisibility >= 0 else { return 0.22 }
+        guard cameraVisibility >= 0 else { return 0.50 }
 
         let diff = abs(simulatedLidarVisibility - cameraVisibility)
-        let disagreement = min(1.0, max(0.0, (diff - 6.0) / 48.0))
+        let disagreement = min(1.0, max(0.0, (diff - 10.0) / 55.0))
 
         // In Test Lab, LiDAR should stay a supporting signal so slider changes
         // do not overwhelm image-based camera classification.
-        let confidence = 0.22 - 0.14 * disagreement
-        return min(0.22, max(0.08, confidence))
-    }
-
-    private func effectiveSimulatedLidarVisibility(cameraVisibility: Double) -> Double {
-        guard simulatedLidarEnabled else { return -1 }
-        guard cameraVisibility >= 0 else { return simulatedLidarVisibility }
-
-        let diff = abs(simulatedLidarVisibility - cameraVisibility)
-        let disagreement = min(1.0, max(0.0, (diff - 6.0) / 48.0))
-
-        // Pull simulated LiDAR strongly towards camera evidence in Test Mode.
-        let pullToCamera = 0.72 + 0.23 * disagreement
-        let blended = (1.0 - pullToCamera) * simulatedLidarVisibility + pullToCamera * cameraVisibility
-
-        // Keep a limited LiDAR signature while preventing domination.
-        let maxOffsetFromCamera = 4.0 + (1.0 - disagreement) * 3.0
-        let lower = cameraVisibility - maxOffsetFromCamera
-        let upper = cameraVisibility + maxOffsetFromCamera
-        let clipped = min(max(blended, lower), upper)
-        return min(100.0, max(1.0, clipped))
+        let confidence = 0.50 - 0.20 * disagreement
+        return min(0.50, max(0.30, confidence))
     }
 
     private func resetEngineState() {
@@ -362,7 +342,7 @@ final class FogTestModeViewModel: ObservableObject {
 
         let sortedByVisibility = rawPredictions.sorted { $0.visibility < $1.visibility }
         let center = Double(sortedByVisibility.count - 1) / 2.0
-        let spreadStep = 3.5 + 6.5 * divergenceStrength
+        let spreadStep = 1.2 + 2.8 * divergenceStrength
         var spreadByMode: [FusionAlgorithmMode: Double] = [:]
 
         for (index, prediction) in sortedByVisibility.enumerated() {
@@ -372,7 +352,7 @@ final class FogTestModeViewModel: ObservableObject {
         return rawPredictions.map { prediction in
             let extra = spreadByMode[prediction.mode] ?? 0.0
             let adjusted = min(100.0, max(1.0, prediction.visibility + extra))
-            let adjustedConfidence = min(1.0, max(0.0, prediction.confidence * (0.88 + 0.12 * (1.0 - divergenceStrength))))
+            let adjustedConfidence = min(1.0, max(0.0, prediction.confidence * (0.92 + 0.08 * (1.0 - divergenceStrength))))
             return AlgorithmPrediction(mode: prediction.mode,
                                        visibility: adjusted,
                                        confidence: adjustedConfidence)
@@ -385,20 +365,14 @@ final class FogTestModeViewModel: ObservableObject {
                                      cameraVisibility: Double) -> Double {
         let safeRaw = min(100.0, max(1.0, rawVisibility))
         let anchorLidar = lidarVisibility >= 0 ? lidarVisibility : safeRaw
-        let cameraAvailable = cameraVisibility >= 0
-        let anchorCamera = cameraAvailable ? cameraVisibility : safeRaw
+        let anchorCamera = cameraVisibility >= 0 ? cameraVisibility : safeRaw
         let disagreement = min(1.0, max(0.0, abs(anchorLidar - anchorCamera) / 70.0))
+        let midpoint = 0.5 * (anchorLidar + anchorCamera)
 
-        let cameraPull = cameraAvailable ? (0.72 + 0.22 * disagreement) : 0.0
-        let base = cameraPull * anchorCamera + (1.0 - cameraPull) * safeRaw
-
-        let spreadStrength = 1.8 + 4.4 * divergenceStrength
-        var adjusted = base + modeBias(mode) * spreadStrength
-
-        if cameraAvailable {
-            let cameraClamp = 16.0 + (1.0 - disagreement) * 10.0
-            adjusted = min(max(adjusted, anchorCamera - cameraClamp), anchorCamera + cameraClamp)
-        }
+        let bias = modeBias(mode)
+        let biasScale = (0.35 + 0.65 * disagreement) * divergenceStrength
+        let contrastTerm = (safeRaw - midpoint) * 0.18 * divergenceStrength
+        let adjusted = safeRaw + bias * biasScale + contrastTerm
 
         return min(100.0, max(1.0, adjusted))
     }
@@ -406,21 +380,21 @@ final class FogTestModeViewModel: ObservableObject {
     private func modeBias(_ mode: FusionAlgorithmMode) -> Double {
         switch mode {
         case .ensemble: return 0.0
-        case .asa: return -1.0
-        case .pso: return 0.9
-        case .gd: return -1.7
-        case .aStar: return 1.3
-        case .ga: return 1.9
-        case .asaPso: return 0.5
-        case .asaGa: return -0.7
-        case .psoGa: return 1.1
-        case .gdGa: return -1.0
-        case .asaPsoGdGa: return 0.2
-        case .asaPsoAStarGdEqual: return 0.8
-        case .ensembleAsa: return -0.4
-        case .psoAStar: return 1.2
-        case .asaGd: return -1.3
-        case .consensusTop2: return 0.4
+        case .asa: return -2.8
+        case .pso: return 2.6
+        case .gd: return -5.0
+        case .aStar: return 4.2
+        case .ga: return 5.5
+        case .asaPso: return 1.6
+        case .asaGa: return -1.8
+        case .psoGa: return 3.4
+        case .gdGa: return -3.2
+        case .asaPsoGdGa: return 0.8
+        case .asaPsoAStarGdEqual: return 2.9
+        case .ensembleAsa: return -1.4
+        case .psoAStar: return 3.9
+        case .asaGd: return -4.2
+        case .consensusTop2: return 1.2
         }
     }
 

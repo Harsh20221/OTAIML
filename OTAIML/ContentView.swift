@@ -17,13 +17,20 @@ struct ContentView: View {
     @StateObject private var locationManager = LocationManager()
     @StateObject private var bleManager      = BLEManager()
     @StateObject private var lidarManager    = LiDARManager()
+    @StateObject private var warningSystem   = EarlyWarningSystem()
     @Environment(\.scenePhase) private var scenePhase
+    private let warningTicker = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     @State private var simMode       = false
     @State private var simSpeed      = 40.0    // km/h
     @State private var simHeading    = 90.0    // degrees
     /// Simulated visibility in metres (1 = very dense fog … 100 = clear)
     @State private var simVisibility = 100.0
+    @State private var showLightFogPopup = false
+    @State private var previousFogLevel: FogLevel = .unavailable
+    @State private var lastLightFogPopupAt: Date = .distantPast
+
+    private let lightFogPopupCooldown: TimeInterval = 12.0
 
     private var displaySpeedKmh: Double { simMode ? simSpeed   : locationManager.speedKmh }
     private var displayHeading:  Double { simMode ? simHeading : locationManager.heading  }
@@ -34,6 +41,10 @@ struct ContentView: View {
                 VStack(spacing: 20) {
 
                     BLEStatusRow(bleManager: bleManager)
+
+                    if let warning = warningSystem.primaryWarning {
+                        EarlyWarningBanner(warning: warning)
+                    }
 
                     MyStatusCard(
                         speedKmh:        displaySpeedKmh,
@@ -60,7 +71,8 @@ struct ContentView: View {
                     NearbyDevicesSection(
                         peers:  bleManager.peers,
                         myLat:  locationManager.latitude,
-                        myLon:  locationManager.longitude
+                        myLon:  locationManager.longitude,
+                        warningLookup: warningSystem.warningsByPeer
                     )
                 }
                 .padding()
@@ -68,22 +80,51 @@ struct ContentView: View {
             .navigationTitle("🌫️ Fog Detection")
             .navigationBarTitleDisplayMode(.large)
         }
-        .onAppear { locationManager.requestPermission() }
+        .alert("Be Cautious", isPresented: $showLightFogPopup) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Light fog detected. Reduce speed and maintain safe distance.")
+        }
+        .onAppear {
+            locationManager.requestPermission()
+            refreshWarnings()
+            maybeShowLightFogPopup(for: activeFogLevel)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 locationManager.startUpdating()
                 lidarManager.startSession()
+                refreshWarnings()
             }
         }
         // Immediate BLE push on any sensor change
         .onReceive(locationManager.$heading)         { _ in if !simMode { pushToBLE() } }
         .onReceive(locationManager.$speed)           { _ in if !simMode { pushToBLE() } }
         .onReceive(locationManager.$latitude)        { _ in if !simMode { pushToBLE() } }
+        .onReceive(locationManager.$longitude)       { _ in if !simMode { pushToBLE() } }
         .onReceive(lidarManager.$visibilityRange)    { _ in pushToBLE() }
-        .onChange(of: simMode)       { _, _ in pushToBLE() }
+        .onReceive(lidarManager.$fogLevel)           { level in
+            refreshWarnings()
+            if !simMode { maybeShowLightFogPopup(for: level) }
+        }
+        .onReceive(bleManager.$peers)                { _ in refreshWarnings() }
+        .onReceive(warningTicker)                    { now in refreshWarnings(now: now) }
+        .onChange(of: simMode)       { _, _ in
+            pushToBLE()
+            maybeShowLightFogPopup(for: activeFogLevel)
+        }
         .onChange(of: simSpeed)      { _, _ in if simMode { pushToBLE() } }
         .onChange(of: simHeading)    { _, _ in if simMode { pushToBLE() } }
-        .onChange(of: simVisibility) { _, _ in if simMode { pushToBLE() } }
+        .onChange(of: simVisibility) { _, _ in
+            if simMode {
+                pushToBLE()
+                maybeShowLightFogPopup(for: activeFogLevel)
+            }
+        }
+    }
+
+    private var activeFogLevel: FogLevel {
+        simMode ? FogLevel.from(visibility: Float(simVisibility)) : lidarManager.fogLevel
     }
 
     private func pushToBLE() {
@@ -96,6 +137,37 @@ struct ContentView: View {
         let lon = locationManager.longitude
         bleManager.updateMyData(velocity: v, heading: h,
                                 visibility: vis, latitude: lat, longitude: lon)
+        refreshWarnings()
+    }
+
+    private func refreshWarnings(now: Date = .now) {
+        let mySpeed = simMode ? simSpeed / 3.6 : locationManager.speed
+        let myHeading = simMode ? simHeading : locationManager.heading
+        let myVisibility = simMode ? simVisibility : lidarManager.visibilityRange
+        let myFog = simMode
+            ? FogLevel.from(visibility: Float(simVisibility))
+            : lidarManager.fogLevel
+
+        warningSystem.update(
+            mySpeedMps: mySpeed,
+            myHeadingDeg: myHeading,
+            myVisibilityMetres: myVisibility,
+            myFogLevel: myFog,
+            myLatitude: locationManager.latitude,
+            myLongitude: locationManager.longitude,
+            peers: bleManager.peers,
+            now: now
+        )
+    }
+
+    private func maybeShowLightFogPopup(for level: FogLevel, now: Date = .now) {
+        defer { previousFogLevel = level }
+        guard level == .light else { return }
+        let enteredLightFog = previousFogLevel != .light
+        let cooldownPassed = now.timeIntervalSince(lastLightFogPopupAt) >= lightFogPopupCooldown
+        guard enteredLightFog && cooldownPassed else { return }
+        showLightFogPopup = true
+        lastLightFogPopupAt = now
     }
 }
 
@@ -468,6 +540,7 @@ struct NearbyDevicesSection: View {
     let peers: [PeerData]
     let myLat: Double
     let myLon: Double
+    let warningLookup: [String: ProximityWarning]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -489,7 +562,10 @@ struct NearbyDevicesSection: View {
                 EmptyPeersView()
             } else {
                 ForEach(peers) { peer in
-                    PeerRow(peer: peer, myLat: myLat, myLon: myLon)
+                    PeerRow(peer: peer,
+                            myLat: myLat,
+                            myLon: myLon,
+                            warning: warningLookup[peer.id])
                 }
             }
         }
@@ -515,6 +591,7 @@ struct PeerRow: View {
     let peer:  PeerData
     let myLat: Double
     let myLon: Double
+    let warning: ProximityWarning?
 
     // Closing-speed tracking
     @State private var prevDist: Double? = nil
@@ -584,6 +661,10 @@ struct PeerRow: View {
                         Label(peer.fogLevel.label, systemImage: peer.fogLevel.sfSymbol)
                             .font(.caption).foregroundStyle(peer.fogLevel.color)
                     }
+                }
+
+                if let warning {
+                    PeerWarningBadge(warning: warning)
                 }
             }
 

@@ -93,6 +93,7 @@ class LiDARManager: NSObject, ObservableObject {
     @Published var lidarVisibility:  Double = -1
     @Published var cameraVisibility: Double = -1
     @Published var cameraScore:      Double = 1.0    // forwarded from CameraFogAnalyzer
+    @Published var nearLensHaze:     Double = 0.0    // forwarded from CameraFogAnalyzer
 
     // MARK: Live sensor images for UI
     @Published var depthImage:  CGImage? = nil   // LiDAR jet-colour heatmap
@@ -144,6 +145,11 @@ class LiDARManager: NSObject, ObservableObject {
             .sink { [weak self] s in self?.cameraScore = s }
             .store(in: &cancellables)
 
+        cameraAnalyzer.$nearLensHaze
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] h in self?.nearLensHaze = h }
+            .store(in: &cancellables)
+
         // Forward the live camera thumbnail (generated in processFrame, works for both
         // the ARKit path on LiDAR devices and the AVFoundation fallback path)
         cameraAnalyzer.$previewImage
@@ -189,24 +195,45 @@ class LiDARManager: NSObject, ObservableObject {
 
     /// Combine latest sensor readings through the ASA fusion engine.
     private func runFusion() {
-        let lidarReading = SensorReading(visibility: lidarVisibility,
-                                         score: lidarVisibility >= 0 ? 0.75 : 0.0)
+        let severeCameraHaze = nearLensHaze > 0.70 && cameraVisibility >= 0 && cameraVisibility <= 10
+        let lidarScore: Double = {
+            guard lidarVisibility >= 0 else { return 0.0 }
+            if severeCameraHaze { return 0.25 }
+            if nearLensHaze > 0.45 { return 0.50 }
+            return 0.75
+        }()
+        let lidarReading = SensorReading(visibility: lidarVisibility, score: lidarScore)
 
-        // Camera is useful as a fog *corroborator*, not as a "clear" indicator.
-        // Normal indoor rooms always score clear on camera (high contrast, good saturation).
-        // When camera reports clear (≥ 30 m) we mark it as *unavailable* (visibility: -1)
-        // so the fusion engine uses LiDAR alone — this stops the 100 m ghost from
-        // diluting a real Dense/VeryDense LiDAR reading via the weighted average.
-        let cameraIsFoggy = cameraVisibility >= 0 && cameraVisibility < 30
+        // On non-LiDAR devices, camera is primary and heavily trusted.
+        // On LiDAR devices, always include camera with low baseline trust,
+        // increasing trust when camera reports foggier visibility.
+        let cameraThresholdOnLiDAR = 45.0
+        let cameraUsable = cameraVisibility >= 0
+        let cameraWeight: Double = {
+            guard cameraUsable else { return 0.0 }
+            if !isAvailable { return nearLensHaze > 0.45 ? 0.95 : 0.80 }
+            if severeCameraHaze { return 1.10 }
+            if nearLensHaze > 0.45 { return 0.75 }
+            return cameraVisibility < cameraThresholdOnLiDAR ? 0.45 : 0.20
+        }()
         let cameraReading = SensorReading(
-            visibility: cameraIsFoggy ? cameraVisibility : -1,
-            score:      cameraIsFoggy ? 0.40 : 0.0
+            visibility: cameraUsable ? cameraVisibility : -1,
+            score:      cameraWeight
         )
 
         let fused = fusionEngine.update(lidar: lidarReading, camera: cameraReading)
 
-        visibilityRange = fused
-        fogLevel        = fusionEngine.fusedFogLevel
+        var adjustedFused = fused
+        if cameraVisibility >= 0 {
+            if severeCameraHaze {
+                adjustedFused = min(adjustedFused, cameraVisibility)
+            } else if nearLensHaze > 0.45 {
+                adjustedFused = min(adjustedFused, 0.65 * adjustedFused + 0.35 * cameraVisibility)
+            }
+        }
+
+        visibilityRange = adjustedFused
+        fogLevel        = FogLevel.from(visibility: Float(adjustedFused))
         wLidar          = fusionEngine.wLidar
         wCamera         = fusionEngine.wCamera
         asaContrib      = fusionEngine.asaContrib
@@ -324,10 +351,10 @@ extension LiDARManager: ARSessionDelegate {
 
         let vis: Double = {
             switch sr {
-            case 0.65...:      return 100.0
-            case 0.40..<0.65:  return  22.0
-            case 0.20..<0.40:  return  10.0
-            case 0.05..<0.20:  return   3.5
+            case 0.78...:      return 100.0
+            case 0.52..<0.78:  return  22.0
+            case 0.28..<0.52:  return  10.0
+            case 0.10..<0.28:  return   3.5
             default:           return   1.0
             }
         }()

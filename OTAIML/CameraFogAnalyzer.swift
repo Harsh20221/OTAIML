@@ -43,6 +43,8 @@ final class CameraFogAnalyzer: NSObject, ObservableObject {
     @Published var cameraScore:    Double = 1.0
     /// Estimated visibility in metres derived from camera score alone.
     @Published var visibilityRange: Double = 100.0
+    /// Near-lens haze intensity [0,1], higher means plume/fog likely near camera.
+    @Published var nearLensHaze: Double = 0.0
     /// True once the capture session is running.
     @Published var isRunning: Bool = false
 
@@ -198,46 +200,100 @@ extension CameraFogAnalyzer: AVCaptureVideoDataOutputSampleBufferDelegate {
                          colorSpace: CGColorSpaceCreateDeviceRGB())
 
         var sumLum = 0.0;  var sumSq = 0.0
+        var centerSumLum = 0.0; var centerSumSq = 0.0
+        var centerSatSum = 0.0
+        var centerCount  = 0
+        let cx0 = w * 3 / 10, cx1 = w * 7 / 10
+        let cy0 = h * 3 / 10, cy1 = h * 7 / 10
         let nPixels = w * h
-        for i in stride(from: 0, to: nPixels * 4, by: 4) {
-            let l = 0.299 * Double(bitmap[i])     / 255.0
-                  + 0.587 * Double(bitmap[i + 1]) / 255.0
-                  + 0.114 * Double(bitmap[i + 2]) / 255.0
-            sumLum += l;  sumSq += l * l
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                let r = Double(bitmap[i])     / 255.0
+                let g = Double(bitmap[i + 1]) / 255.0
+                let b = Double(bitmap[i + 2]) / 255.0
+
+                let l = 0.299 * r + 0.587 * g + 0.114 * b
+                sumLum += l
+                sumSq += l * l
+
+                if x >= cx0 && x < cx1 && y >= cy0 && y < cy1 {
+                    centerSumLum += l
+                    centerSumSq += l * l
+                    let pxMax = max(r, g, b)
+                    let pxMin = min(r, g, b)
+                    let pxSat = pxMax > 0 ? (pxMax - pxMin) / pxMax : 0.0
+                    centerSatSum += pxSat
+                    centerCount += 1
+                }
+            }
         }
         let mean     = sumLum / Double(nPixels)
         let variance = sumSq  / Double(nPixels) - mean * mean
         let contrast = sqrt(max(0, variance))
 
+        let centerMean = centerCount > 0 ? centerSumLum / Double(centerCount) : mean
+        let centerVar  = centerCount > 0 ? centerSumSq / Double(centerCount) - centerMean * centerMean : variance
+        let centerContrast = sqrt(max(0, centerVar))
+        let centerSat = centerCount > 0 ? centerSatSum / Double(centerCount) : saturation
+
         // ── 5. Normalise & score ──────────────────────────────────────────
-        let contrastScore = min(1.0, contrast   / 0.12)
-        let satScore      = min(1.0, saturation / 0.15)
+        // Tuned for higher fog sensitivity: require stronger contrast/saturation
+        // to classify a frame as truly clear.
+        let contrastScore = min(1.0, contrast   / 0.18)
+        let satScore      = min(1.0, saturation / 0.24)
         let brightScore   = meanLum < 0.7 ? 1.0 : max(0.0, 1.0 - (meanLum - 0.7) / 0.3)
+        let centerContrastScore = min(1.0, centerContrast / 0.13)
+        let centerSatScore      = min(1.0, centerSat      / 0.20)
+        let centerBrightScore   = centerMean < 0.72 ? 1.0 : max(0.0, 1.0 - (centerMean - 0.72) / 0.28)
+
+        // Local haze detector for vaporiser-like plumes near the lens.
+        let localHaze = min(1.0, max(0.0,
+            0.60 * (1.0 - centerContrastScore)
+          + 0.25 * (1.0 - centerSatScore)
+          + 0.15 * (1.0 - centerBrightScore)
+        ))
+
+                let moderateNearLensHaze = centerContrast < 0.060 && centerSat < 0.24 && centerMean > 0.38
+                let severeNearLensHaze   = centerContrast < 0.045 && centerSat < 0.20 && centerMean > 0.42
 
         // ── 6. EMA smoothing ──────────────────────────────────────────────
-        let α = 0.35
+        let α = 0.50
         emaContrast   = emaContrast   * (1 - α) + contrastScore * α
         emaSaturation = emaSaturation * (1 - α) + satScore       * α
         emaBrightness = emaBrightness * (1 - α) + brightScore    * α
-        let score = 0.50 * emaContrast + 0.30 * emaSaturation + 0.20 * emaBrightness
+        let baseScore = 0.55 * emaContrast + 0.25 * emaSaturation + 0.20 * emaBrightness
+        var score = max(0.0, baseScore * (1.0 - 0.45 * localHaze))
+        if severeNearLensHaze {
+            score = min(score, 0.14)
+        } else if moderateNearLensHaze {
+            score = min(score, 0.28)
+        }
+
+        let hazeSignal: Double = {
+            if severeNearLensHaze { return max(localHaze, 0.95) }
+            if moderateNearLensHaze { return max(localHaze, 0.70) }
+            return localHaze
+        }()
 
         // ── 7. Map score → visibility ─────────────────────────────────────
         let vis: Double
         switch score {
-        case 0.65...:      vis = 100.0
-        case 0.40..<0.65:  vis =  22.0
-        case 0.20..<0.40:  vis =  10.0
-        case 0.05..<0.20:  vis =   3.5
+        case 0.84...:      vis = 100.0
+        case 0.62..<0.84:  vis =  22.0
+        case 0.42..<0.62:  vis =  10.0
+        case 0.24..<0.42:  vis =   3.5
         default:           vis =   1.0
         }
 
         // ── 8. Publish: score + visibility + live preview thumbnail ───────
         // createCGImage is safe to call on the analysis queue.
         let previewCG = ciContext.createCGImage(thumb, from: thumb.extent)
-        let s = score;  let v = vis
+        let s = score;  let v = vis; let haze = hazeSignal
         DispatchQueue.main.async { [weak self] in
             self?.cameraScore     = s
             self?.visibilityRange = v
+            self?.nearLensHaze    = haze
             if let img = previewCG { self?.previewImage = img }
         }
     }

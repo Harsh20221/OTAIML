@@ -212,10 +212,12 @@ final class FogFusionEngine: ObservableObject {
 
     @discardableResult
     func updateLiveMonitor(lidar: SensorReading, camera: SensorReading) -> Double {
-        let asaVis = stepASA(lidar: lidar, camera: camera)
-        let psoVis = stepPSO(lidar: lidar, camera: camera)
-        let gdVis = stepGD(lidar: lidar, camera: camera)
-        let gaVis = stepGA(lidar: lidar, camera: camera)
+        let (effectiveLidar, effectiveCamera) = adjustedReadingsForDisagreement(lidar: lidar, camera: camera)
+
+        let asaVis = stepASA(lidar: effectiveLidar, camera: effectiveCamera)
+        let psoVis = stepPSO(lidar: effectiveLidar, camera: effectiveCamera)
+        let gdVis = stepGD(lidar: effectiveLidar, camera: effectiveCamera)
+        let gaVis = stepGA(lidar: effectiveLidar, camera: effectiveCamera)
 
         let weights = inverseEnergyWeights(
             items: [
@@ -224,8 +226,8 @@ final class FogFusionEngine: ObservableObject {
                 ("GD", gdVis),
                 ("GA", gaVis)
             ],
-            lidar: lidar,
-            camera: camera
+            lidar: effectiveLidar,
+            camera: effectiveCamera
         )
 
         let wASA = weights["ASA"] ?? 0.0
@@ -239,7 +241,17 @@ final class FogFusionEngine: ObservableObject {
         )
 
         let (wLf, wCf) = softmax(finalTheta)
-        let fusedFinal = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+        let fusedRaw = fusedEstimate(wL: wLf, wC: wCf, lidar: effectiveLidar, camera: effectiveCamera)
+        let fusedFinal = calibratedFusedVisibility(
+            rawFused: fusedRaw,
+            lidar: effectiveLidar,
+            camera: effectiveCamera,
+            asaWeight: wASA,
+            psoWeight: wPSO,
+            gdWeight: wGD,
+            aStarWeight: 0.0,
+            gaWeight: wGA
+        )
         let level = FogLevel.from(visibility: Float(fusedFinal))
 
         let dominant = [
@@ -260,8 +272,8 @@ final class FogFusionEngine: ObservableObject {
         gaContrib = wGA
         fusionConfidence = computeFusionConfidence(
             fused: fusedFinal,
-            lidar: lidar,
-            camera: camera,
+            lidar: effectiveLidar,
+            camera: effectiveCamera,
             algorithmWeights: [wASA, wPSO, wGD, wGA]
         )
         dominantAlgo = dominant
@@ -276,6 +288,10 @@ final class FogFusionEngine: ObservableObject {
     func update(lidar: SensorReading,
                 camera: SensorReading,
                 mode: FusionAlgorithmMode = .ensemble) -> Double {
+        let (effectiveLidar, effectiveCamera) = adjustedReadingsForDisagreement(lidar: lidar, camera: camera)
+        let lidar = effectiveLidar
+        let camera = effectiveCamera
+
         var wASA = 0.0
         var wPSO = 0.0
         var wGD = 0.0
@@ -783,18 +799,77 @@ final class FogFusionEngine: ObservableObject {
         let lidarAvailable = lidar.visibility >= 0
         let cameraAvailable = camera.visibility >= 0
 
-        guard !lidarAvailable && cameraAvailable else {
+        switch (lidarAvailable, cameraAvailable) {
+        case (true, true):
+            return applyDualSensorRobustness(
+                rawFused: rawFused,
+                lidarVisibility: lidar.visibility,
+                cameraVisibility: camera.visibility
+            )
+
+        case (false, true):
+            let profile = cameraOnlyCalibrationProfile(
+                asaWeight: asaWeight,
+                psoWeight: psoWeight,
+                gdWeight: gdWeight,
+                aStarWeight: aStarWeight,
+                gaWeight: gaWeight
+            )
+            return applyCameraOnlyProfile(cameraVisibility: camera.visibility, profile: profile)
+
+        default:
             return rawFused
         }
+    }
 
-        let profile = cameraOnlyCalibrationProfile(
-            asaWeight: asaWeight,
-            psoWeight: psoWeight,
-            gdWeight: gdWeight,
-            aStarWeight: aStarWeight,
-            gaWeight: gaWeight
+    private func adjustedReadingsForDisagreement(lidar: SensorReading,
+                                                 camera: SensorReading) -> (SensorReading, SensorReading) {
+        let lidarAvailable = lidar.visibility >= 0
+        let cameraAvailable = camera.visibility >= 0
+        guard lidarAvailable && cameraAvailable else {
+            return (lidar, camera)
+        }
+
+        let diff = abs(lidar.visibility - camera.visibility)
+        let disagreement = min(1.0, max(0.0, (diff - 10.0) / 55.0))
+        let lidarOptimism = min(1.0, max(0.0, (lidar.visibility - camera.visibility - 8.0) / 45.0))
+
+        let lidarScale = max(0.15, 1.0 - 0.72 * disagreement - 0.20 * lidarOptimism)
+        let cameraScale = max(0.60, 1.0 - 0.18 * disagreement)
+
+        let adjustedLidar = SensorReading(
+            visibility: lidar.visibility,
+            score: min(1.0, max(0.0, lidar.score * lidarScale))
         )
-        return applyCameraOnlyProfile(cameraVisibility: camera.visibility, profile: profile)
+        let adjustedCamera = SensorReading(
+            visibility: camera.visibility,
+            score: min(1.0, max(0.0, camera.score * cameraScale))
+        )
+        return (adjustedLidar, adjustedCamera)
+    }
+
+    private func applyDualSensorRobustness(rawFused: Double,
+                                           lidarVisibility: Double,
+                                           cameraVisibility: Double) -> Double {
+        let lidarBounded = min(100.0, max(0.0, lidarVisibility))
+        let cameraBounded = min(100.0, max(0.0, cameraVisibility))
+        let boundedRaw = min(100.0, max(0.0, rawFused))
+
+        let diff = abs(lidarBounded - cameraBounded)
+        let disagreement = min(1.0, max(0.0, (diff - 12.0) / 55.0))
+
+        // Safety-first: when sensors disagree strongly, bias towards the foggier estimate.
+        let conservativeTarget = min(lidarBounded, cameraBounded)
+        let conservativeMix = 0.65 * disagreement
+        let stabilized = (1.0 - conservativeMix) * boundedRaw + conservativeMix * conservativeTarget
+
+        // Prevent abrupt swings far from camera evidence under severe conflict.
+        let maxCameraOffset = 14.0 + (1.0 - disagreement) * 18.0
+        let lower = cameraBounded - maxCameraOffset
+        let upper = cameraBounded + maxCameraOffset
+        let clipped = min(max(stabilized, lower), upper)
+
+        return min(100.0, max(0.0, clipped))
     }
 
     private func cameraOnlyCalibrationProfile(asaWeight: Double,

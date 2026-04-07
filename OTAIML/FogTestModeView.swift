@@ -171,12 +171,13 @@ final class FogTestModeViewModel: ObservableObject {
     }
 
     private func recomputeFusion() -> Double {
+        let cameraVisibility = assessment?.visibilityMetres ?? -1
+        let lidarConfidence = simulatedLidarConfidence(cameraVisibility: cameraVisibility)
         let lidarReading = SensorReading(
             visibility: simulatedLidarEnabled ? simulatedLidarVisibility : -1,
-            score: simulatedLidarEnabled ? 1.00 : 0.0
+            score: lidarConfidence
         )
 
-        let cameraVisibility = assessment?.visibilityMetres ?? -1
         let cameraConfidence = assessment.map { max(0.30, min(0.80, $0.confidence)) } ?? 0.0
         let cameraReading = SensorReading(visibility: cameraVisibility, score: cameraConfidence)
 
@@ -204,6 +205,19 @@ final class FogTestModeViewModel: ObservableObject {
         gaContrib = engine.gaContrib
         dominantAlgo = engine.dominantAlgo
         return fusionMs
+    }
+
+    private func simulatedLidarConfidence(cameraVisibility: Double) -> Double {
+        guard simulatedLidarEnabled else { return 0.0 }
+        guard cameraVisibility >= 0 else { return 0.50 }
+
+        let diff = abs(simulatedLidarVisibility - cameraVisibility)
+        let disagreement = min(1.0, max(0.0, (diff - 10.0) / 55.0))
+
+        // In Test Lab, LiDAR should stay a supporting signal so slider changes
+        // do not overwhelm image-based camera classification.
+        let confidence = 0.50 - 0.20 * disagreement
+        return min(0.50, max(0.30, confidence))
     }
 
     private func csvEscape(_ value: String) -> String {

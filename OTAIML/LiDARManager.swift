@@ -107,7 +107,6 @@ class LiDARManager: NSObject, ObservableObject {
     @Published var asaContrib:   Double = 1.0 / 3.0
     @Published var psoContrib:   Double = 1.0 / 3.0
     @Published var gdContrib:    Double = 1.0 / 3.0
-    @Published var gaContrib:    Double = 0.0
     @Published var dominantAlgo: String = "Ensemble"
 
     // MARK: Sub-managers
@@ -123,6 +122,15 @@ class LiDARManager: NSObject, ObservableObject {
     /// Accumulates the first N post-lock frames before seeding smoothedRatio.
     private var warmupRatios: [Double] = []
     private let warmupCount = 3
+    private var recentRawRatios: [Double] = []
+    private let ratioWindowSize = 5
+
+    // Live fog-label stabilizer to avoid quick toggling when phone motion
+    // causes temporary cross-threshold visibility jitter.
+    private var stableFogLevel: FogLevel = .unavailable
+    private var pendingFogLevel: FogLevel? = nil
+    private var pendingFogHits: Int = 0
+    private let fogLevelSwitchHitsRequired = 2
 
     // MARK: Combine subscriptions
     private var cancellables = Set<AnyCancellable>()
@@ -167,6 +175,12 @@ class LiDARManager: NSObject, ObservableObject {
         session?.pause()
         cameraAnalyzer.stopSession()
         isRunning = false
+        smoothedRatio = nil
+        warmupRatios.removeAll()
+        recentRawRatios.removeAll()
+        stableFogLevel = .unavailable
+        pendingFogLevel = nil
+        pendingFogHits = 0
     }
 
     // MARK: - Private
@@ -197,32 +211,52 @@ class LiDARManager: NSObject, ObservableObject {
     /// Combine latest sensor readings through the ASA fusion engine.
     private func runFusion() {
         let severeCameraHaze = nearLensHaze > 0.70 && cameraVisibility >= 0 && cameraVisibility <= 10
-        let lidarScore: Double = {
+        let baseLidarScore: Double = {
             guard lidarVisibility >= 0 else { return 0.0 }
             if severeCameraHaze { return 0.25 }
             if nearLensHaze > 0.45 { return 0.50 }
             return 0.75
         }()
-        let lidarReading = SensorReading(visibility: lidarVisibility, score: lidarScore)
 
         // On non-LiDAR devices, camera is primary and heavily trusted.
         // On LiDAR devices, always include camera with low baseline trust,
         // increasing trust when camera reports foggier visibility.
         let cameraThresholdOnLiDAR = 45.0
         let cameraUsable = cameraVisibility >= 0
-        let cameraWeight: Double = {
+        let baseCameraWeight: Double = {
             guard cameraUsable else { return 0.0 }
             if !isAvailable { return nearLensHaze > 0.45 ? 0.95 : 0.80 }
             if severeCameraHaze { return 1.10 }
             if nearLensHaze > 0.45 { return 0.75 }
             return cameraVisibility < cameraThresholdOnLiDAR ? 0.45 : 0.20
         }()
+
+        var lidarScore = baseLidarScore
+        var cameraScore = baseCameraWeight
+        if lidarVisibility >= 0, cameraUsable {
+            let diff = abs(lidarVisibility - cameraVisibility)
+            let disagreement = min(1.0, max(0.0, (diff - 8.0) / 48.0))
+
+            // When sensors disagree strongly, damp the sensor that is reporting
+            // much clearer conditions so fog does not suddenly flip to light.
+            if lidarVisibility > cameraVisibility {
+                lidarScore *= (1.0 - 0.78 * disagreement)
+                cameraScore *= (1.0 - 0.20 * disagreement)
+            } else {
+                cameraScore *= (1.0 - 0.74 * disagreement)
+                lidarScore *= (1.0 - 0.20 * disagreement)
+            }
+        }
+        lidarScore = min(1.0, max(0.0, lidarScore))
+        cameraScore = min(1.20, max(0.0, cameraScore))
+
+        let lidarReading = SensorReading(visibility: lidarVisibility, score: lidarScore)
         let cameraReading = SensorReading(
             visibility: cameraUsable ? cameraVisibility : -1,
-            score:      cameraWeight
+            score:      cameraScore
         )
 
-        let fused = fusionEngine.updateLiveMonitor(lidar: lidarReading, camera: cameraReading)
+        let fused = fusionEngine.update(lidar: lidarReading, camera: cameraReading)
 
         var adjustedFused = fused
         if cameraVisibility >= 0 {
@@ -233,15 +267,105 @@ class LiDARManager: NSObject, ObservableObject {
             }
         }
 
+        if lidarVisibility >= 0, cameraVisibility >= 0 {
+            let diff = abs(lidarVisibility - cameraVisibility)
+            let disagreement = min(1.0, max(0.0, (diff - 10.0) / 50.0))
+            if disagreement > 0 {
+                let conservative = min(lidarVisibility, cameraVisibility)
+                let conservativeMix = 0.52 * disagreement
+                adjustedFused = (1.0 - conservativeMix) * adjustedFused + conservativeMix * conservative
+            }
+        }
+
         visibilityRange = adjustedFused
-        fogLevel        = FogLevel.from(visibility: Float(adjustedFused))
+        let rawFogLevel = FogLevel.from(visibility: Float(adjustedFused))
+        fogLevel        = stabilizedFogLevel(target: rawFogLevel, visibility: adjustedFused)
         wLidar          = fusionEngine.wLidar
         wCamera         = fusionEngine.wCamera
         asaContrib      = fusionEngine.asaContrib
         psoContrib      = fusionEngine.psoContrib
         gdContrib       = fusionEngine.gdContrib
-        gaContrib       = fusionEngine.gaContrib
         dominantAlgo    = fusionEngine.dominantAlgo
+    }
+
+    private func stabilizedFogLevel(target: FogLevel, visibility: Double) -> FogLevel {
+        guard target != .unavailable else {
+            stableFogLevel = .unavailable
+            pendingFogLevel = nil
+            pendingFogHits = 0
+            return .unavailable
+        }
+
+        if stableFogLevel == .unavailable {
+            stableFogLevel = target
+            pendingFogLevel = nil
+            pendingFogHits = 0
+            return stableFogLevel
+        }
+
+        if target == stableFogLevel {
+            pendingFogLevel = nil
+            pendingFogHits = 0
+            return stableFogLevel
+        }
+
+        if shouldHoldCurrentFogLevel(current: stableFogLevel, target: target, visibility: visibility) {
+            pendingFogLevel = nil
+            pendingFogHits = 0
+            return stableFogLevel
+        }
+
+        if pendingFogLevel == target {
+            pendingFogHits += 1
+        } else {
+            pendingFogLevel = target
+            pendingFogHits = 1
+        }
+
+        if pendingFogHits >= requiredSwitchHits(current: stableFogLevel, target: target) {
+            stableFogLevel = target
+            pendingFogLevel = nil
+            pendingFogHits = 0
+        }
+
+        return stableFogLevel
+    }
+
+    private func requiredSwitchHits(current: FogLevel, target: FogLevel) -> Int {
+        // Be more conservative when transitioning to clearer conditions.
+        return isClearer(target, than: current) ? (fogLevelSwitchHitsRequired + 1) : fogLevelSwitchHitsRequired
+    }
+
+    private func isClearer(_ candidate: FogLevel, than current: FogLevel) -> Bool {
+        fogRank(candidate) < fogRank(current)
+    }
+
+    private func fogRank(_ level: FogLevel) -> Int {
+        switch level {
+        case .clear: return 0
+        case .light: return 1
+        case .moderate: return 2
+        case .dense: return 3
+        case .veryDense: return 4
+        case .unavailable: return 5
+        }
+    }
+
+    private func shouldHoldCurrentFogLevel(current: FogLevel,
+                                           target: FogLevel,
+                                           visibility: Double) -> Bool {
+        switch (current, target) {
+        case (.clear, .light):       return visibility > 27.0
+        case (.light, .clear):       return visibility < 36.0
+        case (.light, .moderate):    return visibility > 13.0
+        case (.moderate, .light):    return visibility < 19.0
+        case (.moderate, .dense):    return visibility > 4.0
+        case (.dense, .moderate):    return visibility < 7.0
+        case (.dense, .veryDense):   return visibility > 1.7
+        case (.veryDense, .dense):   return visibility < 2.6
+        default:
+            return false
+        }
     }
 }
 
@@ -335,6 +459,11 @@ extension LiDARManager: ARSessionDelegate {
         guard validTotal > totalSampled / 7 else { return }
 
         let rawRatio = Double(highConf) / Double(validTotal)
+        recentRawRatios.append(rawRatio)
+        if recentRawRatios.count > ratioWindowSize {
+            recentRawRatios.removeFirst()
+        }
+        let robustRatio = median(recentRawRatios)
 
         // Symmetric EMA (α = 0.35 new, 0.65 old).
         // We buffer the first 3 post-lock frames and seed from their average;
@@ -342,24 +471,17 @@ extension LiDARManager: ARSessionDelegate {
         // During the warmup window lidarVisibility stays -1 and the fusion
         // falls back to camera-only (which shows Clear for a clear room).
         if smoothedRatio == nil {
-            warmupRatios.append(rawRatio)
+            warmupRatios.append(robustRatio)
             guard warmupRatios.count >= warmupCount else { return }
             smoothedRatio = warmupRatios.reduce(0, +) / Double(warmupRatios.count)
             warmupRatios.removeAll()
         } else {
-            smoothedRatio = smoothedRatio! * 0.65 + rawRatio * 0.35
+            let jump = abs(robustRatio - smoothedRatio!)
+            let alpha = jump > 0.14 ? 0.16 : 0.24
+            smoothedRatio = smoothedRatio! * (1.0 - alpha) + robustRatio * alpha
         }
         let sr = smoothedRatio!
-
-        let vis: Double = {
-            switch sr {
-            case 0.78...:      return 100.0
-            case 0.52..<0.78:  return  22.0
-            case 0.28..<0.52:  return  10.0
-            case 0.10..<0.28:  return   3.5
-            default:           return   1.0
-            }
-        }()
+        let vis = mapLidarRatioToVisibility(sr)
 
         // ── Generate jet-coloured depth preview ───────────────────────────
         // Stride-2 thumbnail (≈ 128×96) generated while buffers are still locked.
@@ -389,6 +511,38 @@ extension LiDARManager: ARSessionDelegate {
 
         lidarVisibility = vis
         runFusion()
+    }
+
+    private func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0.0 }
+        let sorted = values.sorted()
+        if sorted.count % 2 == 1 {
+            return sorted[sorted.count / 2]
+        }
+        let hi = sorted.count / 2
+        return 0.5 * (sorted[hi - 1] + sorted[hi])
+    }
+
+    private func mapLidarRatioToVisibility(_ ratio: Double) -> Double {
+        let r = min(1.0, max(0.0, ratio))
+        switch r {
+        case ..<0.10:
+            return lerp(r, x0: 0.00, x1: 0.10, y0: 1.0,  y1: 3.5)
+        case ..<0.28:
+            return lerp(r, x0: 0.10, x1: 0.28, y0: 3.5,  y1: 10.0)
+        case ..<0.52:
+            return lerp(r, x0: 0.28, x1: 0.52, y0: 10.0, y1: 22.0)
+        case ..<0.78:
+            return lerp(r, x0: 0.52, x1: 0.78, y0: 22.0, y1: 55.0)
+        default:
+            return lerp(r, x0: 0.78, x1: 1.00, y0: 55.0, y1: 100.0)
+        }
+    }
+
+    private func lerp(_ x: Double, x0: Double, x1: Double, y0: Double, y1: Double) -> Double {
+        guard x1 > x0 else { return y1 }
+        let t = min(1.0, max(0.0, (x - x0) / (x1 - x0)))
+        return y0 + t * (y1 - y0)
     }
 
     // MARK: – Depth colour helpers

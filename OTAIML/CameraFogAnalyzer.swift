@@ -66,6 +66,7 @@ final class CameraFogAnalyzer: NSObject, ObservableObject {
     private var emaContrast:    Double = 1.0
     private var emaSaturation:  Double = 1.0
     private var emaBrightness:  Double = 0.5   // 0.5 is neutral mid-grey
+    private var emaVisibility:  Double = 100.0
 
     override init() {
         super.init()
@@ -276,15 +277,11 @@ extension CameraFogAnalyzer: AVCaptureVideoDataOutputSampleBufferDelegate {
             return localHaze
         }()
 
-        // ── 7. Map score → visibility ─────────────────────────────────────
-        let vis: Double
-        switch score {
-        case 0.84...:      vis = 100.0
-        case 0.62..<0.84:  vis =  22.0
-        case 0.42..<0.62:  vis =  10.0
-        case 0.24..<0.42:  vis =   3.5
-        default:           vis =   1.0
-        }
+        // ── 7. Map score → visibility (continuous + temporal smoothing) ──
+        let visRaw = mapScoreToVisibility(score)
+        let visAlpha: Double = severeNearLensHaze ? 0.46 : (moderateNearLensHaze ? 0.34 : 0.24)
+        emaVisibility = emaVisibility * (1.0 - visAlpha) + visRaw * visAlpha
+        let vis = min(100.0, max(0.5, emaVisibility))
 
         // ── 8. Publish: score + visibility + live preview thumbnail ───────
         // createCGImage is safe to call on the analysis queue.
@@ -296,6 +293,28 @@ extension CameraFogAnalyzer: AVCaptureVideoDataOutputSampleBufferDelegate {
             self?.nearLensHaze    = haze
             if let img = previewCG { self?.previewImage = img }
         }
+    }
+
+    private func mapScoreToVisibility(_ score: Double) -> Double {
+        let s = min(1.0, max(0.0, score))
+        switch s {
+        case ..<0.24:
+            return lerp(s, x0: 0.00, x1: 0.24, y0: 1.0,  y1: 3.5)
+        case ..<0.42:
+            return lerp(s, x0: 0.24, x1: 0.42, y0: 3.5,  y1: 10.0)
+        case ..<0.62:
+            return lerp(s, x0: 0.42, x1: 0.62, y0: 10.0, y1: 22.0)
+        case ..<0.84:
+            return lerp(s, x0: 0.62, x1: 0.84, y0: 22.0, y1: 55.0)
+        default:
+            return lerp(s, x0: 0.84, x1: 1.00, y0: 55.0, y1: 100.0)
+        }
+    }
+
+    private func lerp(_ x: Double, x0: Double, x1: Double, y0: Double, y1: Double) -> Double {
+        guard x1 > x0 else { return y1 }
+        let t = min(1.0, max(0.0, (x - x0) / (x1 - x0)))
+        return y0 + t * (y1 - y0)
     }
 }
 //*explanation---

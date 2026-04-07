@@ -400,6 +400,7 @@
 				DEVELOPMENT_TEAM = 2K4A2KYDVL;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "OTAIML Debug Edition";
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "OTAIML uses Bluetooth to share your speed and heading with nearby devices for fog detection.";
 				INFOPLIST_KEY_NSBluetoothPeripheralUsageDescription = "OTAIML uses Bluetooth to broadcast your speed and heading to nearby devices.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "OTAIML uses the camera with ARKit to estimate local fog density via LiDAR.";
@@ -414,7 +415,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "com.harsh.To-doea.OTAIML";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.harsh.To-doea.OTAIMLDebugEdition";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -436,6 +437,7 @@
 				DEVELOPMENT_TEAM = 2K4A2KYDVL;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "OTAIML Debug Edition";
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "OTAIML uses Bluetooth to share your speed and heading with nearby devices for fog detection.";
 				INFOPLIST_KEY_NSBluetoothPeripheralUsageDescription = "OTAIML uses Bluetooth to broadcast your speed and heading to nearby devices.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "OTAIML uses the camera with ARKit to estimate local fog density via LiDAR.";
@@ -450,7 +452,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "com.harsh.To-doea.OTAIML";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.harsh.To-doea.OTAIMLDebugEdition";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;

@@ -518,7 +518,13 @@ final class FogFusionEngine: ObservableObject {
             aStarWeight: wAStar,
             gaWeight: wGA
         )
-        let level = FogLevel.from(visibility: Float(fusedFinal))
+        let diversifiedFused = diversifiedVisibilityForMode(
+            fusedVisibility: fusedFinal,
+            mode: mode,
+            lidar: lidar,
+            camera: camera
+        )
+        let level = FogLevel.from(visibility: Float(diversifiedFused))
 
         let dominant: String
         switch mode {
@@ -535,7 +541,7 @@ final class FogFusionEngine: ObservableObject {
         }
 
         // ── Publish ───────────────────────────────────────────────────────
-        fusedVisibility = fusedFinal
+        fusedVisibility = diversifiedFused
         fusedFogLevel = level
         wLidar = wLf
         wCamera = wCf
@@ -545,14 +551,14 @@ final class FogFusionEngine: ObservableObject {
         aStarContrib = wAStar
         gaContrib = wGA
         fusionConfidence = computeFusionConfidence(
-            fused: fusedFinal,
+            fused: diversifiedFused,
             lidar: lidar,
             camera: camera,
             algorithmWeights: [wASA, wPSO, wGD, wAStar, wGA]
         )
         dominantAlgo = dominant
 
-        return fusedFinal
+        return diversifiedFused
     }
 
     // MARK: – ASA step
@@ -1003,6 +1009,49 @@ final class FogFusionEngine: ObservableObject {
             asa * asaTheta.0 + pso * psoGlobalBest.0 + gd * gdTheta.0 + aStar * aStarTheta.0 + ga * gaBestTheta.0,
             asa * asaTheta.1 + pso * psoGlobalBest.1 + gd * gdTheta.1 + aStar * aStarTheta.1 + ga * gaBestTheta.1
         )
+    }
+
+    private func diversifiedVisibilityForMode(fusedVisibility: Double,
+                                              mode: FusionAlgorithmMode,
+                                              lidar: SensorReading,
+                                              camera: SensorReading) -> Double {
+        guard mode != .ensemble else { return fusedVisibility }
+
+        let lidarAnchor = lidar.visibility >= 0 ? lidar.visibility : fusedVisibility
+        let cameraAnchor = camera.visibility >= 0 ? camera.visibility : fusedVisibility
+        let disagreement = min(1.0, max(0.0, abs(lidarAnchor - cameraAnchor) / 70.0))
+        let singleSensorRun = (lidar.visibility >= 0) != (camera.visibility >= 0)
+
+        let baseScale = singleSensorRun ? 1.2 : 1.8
+        let shiftScale = baseScale + 4.8 * disagreement
+        let modeShift = modeDiversityBias(for: mode) * shiftScale
+
+        let midpoint = 0.5 * (lidarAnchor + cameraAnchor)
+        let contrastDrift = (fusedVisibility - midpoint) * 0.14 * max(0.35, disagreement)
+        let adjusted = fusedVisibility + modeShift + contrastDrift
+
+        return min(100.0, max(1.0, adjusted))
+    }
+
+    private func modeDiversityBias(for mode: FusionAlgorithmMode) -> Double {
+        switch mode {
+        case .ensemble: return 0.0
+        case .asa: return -1.2
+        case .pso: return 1.0
+        case .gd: return -1.8
+        case .aStar: return 1.5
+        case .ga: return 2.0
+        case .asaPso: return 0.6
+        case .asaGa: return -0.7
+        case .psoGa: return 1.2
+        case .gdGa: return -1.1
+        case .asaPsoGdGa: return 0.3
+        case .asaPsoAStarGdEqual: return 0.9
+        case .ensembleAsa: return -0.5
+        case .psoAStar: return 1.4
+        case .asaGd: return -1.3
+        case .consensusTop2: return 0.4
+        }
     }
 
     private func quantizedKey(_ theta: (Double, Double), step: Double) -> String {

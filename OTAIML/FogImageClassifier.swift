@@ -196,12 +196,16 @@ enum FogImageClassifier {
 
     private static func severityLabel(for level: FogLevel) -> String {
         switch level {
-        case .clear, .light:
-            return "Lightly Foggy"
+        case .clear:
+            return "Clear"
+        case .light:
+            return "Light Fog"
         case .moderate:
-            return "Moderately Foggy"
-        case .dense, .veryDense:
-            return "Highly Foggy"
+            return "Moderate Fog"
+        case .dense:
+            return "Dense Fog"
+        case .veryDense:
+            return "Very Dense Fog"
         case .unavailable:
             return "Unavailable"
         }

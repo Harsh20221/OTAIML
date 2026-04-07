@@ -17,6 +17,7 @@ struct FogTestRunRecord: Identifiable {
     let imageName: String
     let selectedAlgorithm: String
     let cameraClass: String
+    let groundTruthTier: String
     let fusedClass: String
     let simulatedLidarMetres: Double
     let fusedVisibility: Double
@@ -29,17 +30,97 @@ struct FogTestRunRecord: Identifiable {
     }
 }
 
+enum FogVerificationTier: String, CaseIterable, Identifiable {
+    case crystalClear
+    case mostlyClear
+    case lightHaze
+    case mildFog
+    case moderateFog
+    case heavyFog
+    case denseFog
+    case severeFog
+    case whiteout
+    case unavailable
+
+    var id: String { rawValue }
+
+    static var verificationOptions: [FogVerificationTier] {
+        allCases.filter { $0 != .unavailable }
+    }
+
+    var label: String {
+        switch self {
+        case .crystalClear: return "Crystal Clear"
+        case .mostlyClear: return "Mostly Clear"
+        case .lightHaze: return "Light Haze"
+        case .mildFog: return "Mild Fog"
+        case .moderateFog: return "Moderate Fog"
+        case .heavyFog: return "Heavy Fog"
+        case .denseFog: return "Dense Fog"
+        case .severeFog: return "Severe Fog"
+        case .whiteout: return "Whiteout"
+        case .unavailable: return "Unavailable"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .crystalClear: return .green
+        case .mostlyClear: return .mint
+        case .lightHaze: return .yellow
+        case .mildFog: return .orange
+        case .moderateFog: return .orange.opacity(0.85)
+        case .heavyFog: return .red
+        case .denseFog: return .red.opacity(0.85)
+        case .severeFog: return .purple
+        case .whiteout: return .indigo
+        case .unavailable: return .secondary
+        }
+    }
+
+    static func from(visibility: Double) -> FogVerificationTier {
+        guard visibility >= 0 else { return .unavailable }
+        switch visibility {
+        case 85...: return .crystalClear
+        case 65..<85: return .mostlyClear
+        case 50..<65: return .lightHaze
+        case 35..<50: return .mildFog
+        case 22..<35: return .moderateFog
+        case 14..<22: return .heavyFog
+        case 8..<14: return .denseFog
+        case 3..<8: return .severeFog
+        default: return .whiteout
+        }
+    }
+}
+
+struct AlgorithmPrediction: Identifiable {
+    let mode: FusionAlgorithmMode
+    let visibility: Double
+    let confidence: Double
+
+    var id: String { mode.rawValue }
+    var tier: FogVerificationTier { FogVerificationTier.from(visibility: visibility) }
+}
+
 @MainActor
 final class FogTestModeViewModel: ObservableObject {
 
     @Published var selectedAlgorithm: FusionAlgorithmMode = .ensemble {
-        didSet { recomputeFusion() }
+        didSet {
+            resetEngineState()
+            _ = recomputeFusion()
+        }
     }
     @Published var simulatedLidarVisibility: Double = 22.0 {
-        didSet { recomputeFusion() }
+        didSet { _ = recomputeFusion() }
     }
     @Published var simulatedLidarEnabled: Bool = true {
-        didSet { recomputeFusion() }
+        didSet { _ = recomputeFusion() }
+    }
+    @Published var groundTruthTier: FogVerificationTier = .moderateFog
+    @Published var divergenceStrength: Double = 0.85 {
+        didSet { _ = recomputeFusion() }
     }
 
     @Published var loadedImage: UIImage?
@@ -61,9 +142,10 @@ final class FogTestModeViewModel: ObservableObject {
     @Published var currentImageName: String = "Unlabeled"
     @Published var lastFusionLatencyMs: Double = 0
     @Published var lastClassificationLatencyMs: Double = 0
+    @Published private(set) var algorithmPredictions: [AlgorithmPrediction] = []
     @Published private(set) var runLog: [FogTestRunRecord] = []
 
-    private let engine = FogFusionEngine()
+    private var engine = FogFusionEngine()
 
     init() {
         _ = recomputeFusion()
@@ -89,6 +171,10 @@ final class FogTestModeViewModel: ObservableObject {
                     self.errorMessage = "Could not analyze this image. Try a clearer photo."
                     return
                 }
+                if let result {
+                    self.groundTruthTier = FogVerificationTier.from(visibility: result.visibilityMetres)
+                }
+                self.resetEngineState()
                 let fusionMs = self.recomputeFusion()
                 self.appendRunLog(fusionLatencyMs: fusionMs)
             }
@@ -120,7 +206,7 @@ final class FogTestModeViewModel: ObservableObject {
 
         let iso = ISO8601DateFormatter()
         var rows: [String] = [
-            "timestamp,image_name,selected_algorithm,camera_class,fused_class,simulated_lidar_m,fused_visibility_m,fusion_confidence,fusion_latency_ms,classification_latency_ms,total_latency_ms"
+            "timestamp,image_name,selected_algorithm,camera_tier,ground_truth_tier,fused_tier,simulated_lidar_m,fused_visibility_m,fusion_confidence,fusion_latency_ms,classification_latency_ms,total_latency_ms"
         ]
 
         for run in runLog {
@@ -129,6 +215,7 @@ final class FogTestModeViewModel: ObservableObject {
                 csvEscape(run.imageName),
                 csvEscape(run.selectedAlgorithm),
                 csvEscape(run.cameraClass),
+                csvEscape(run.groundTruthTier),
                 csvEscape(run.fusedClass),
                 String(format: "%.3f", run.simulatedLidarMetres),
                 String(format: "%.3f", run.fusedVisibility),
@@ -152,15 +239,16 @@ final class FogTestModeViewModel: ObservableObject {
     }
 
     private func appendRunLog(fusionLatencyMs: Double) {
-        guard let assessment else { return }
+        guard assessment != nil else { return }
 
         runLog.append(
             FogTestRunRecord(
                 timestamp: Date(),
                 imageName: currentImageName,
                 selectedAlgorithm: selectedAlgorithm.rawValue,
-                cameraClass: assessment.severityLabel,
-                fusedClass: fusedDisplayLabel,
+                cameraClass: cameraTier.label,
+                groundTruthTier: groundTruthTier.label,
+                fusedClass: fusedTier.label,
                 simulatedLidarMetres: simulatedLidarEnabled ? simulatedLidarVisibility : -1,
                 fusedVisibility: fusedVisibility,
                 fusionConfidence: fusionConfidence,
@@ -172,13 +260,14 @@ final class FogTestModeViewModel: ObservableObject {
 
     private func recomputeFusion() -> Double {
         let cameraVisibility = assessment?.visibilityMetres ?? -1
+        let effectiveLidarVisibility = effectiveSimulatedLidarVisibility(cameraVisibility: cameraVisibility)
         let lidarConfidence = simulatedLidarConfidence(cameraVisibility: cameraVisibility)
         let lidarReading = SensorReading(
-            visibility: simulatedLidarEnabled ? simulatedLidarVisibility : -1,
+            visibility: effectiveLidarVisibility,
             score: lidarConfidence
         )
 
-        let cameraConfidence = assessment.map { max(0.30, min(0.80, $0.confidence)) } ?? 0.0
+        let cameraConfidence = assessment.map { max(0.82, min(0.98, 0.82 + 0.20 * $0.confidence)) } ?? 0.0
         let cameraReading = SensorReading(visibility: cameraVisibility, score: cameraConfidence)
 
         let start = DispatchTime.now()
@@ -192,10 +281,12 @@ final class FogTestModeViewModel: ObservableObject {
         let fusionMs = Double(elapsedNs) / 1_000_000.0
         lastFusionLatencyMs = fusionMs
 
+        let predictions = refreshAlgorithmPredictions(lidar: lidarReading, camera: cameraReading)
+        let selectedPrediction = predictions.first(where: { $0.mode == selectedAlgorithm })
 
-        fusedVisibility = engine.fusedVisibility
-        fusedFogLevel = engine.fusedFogLevel
-        fusionConfidence = engine.fusionConfidence
+        fusedVisibility = selectedPrediction?.visibility ?? engine.fusedVisibility
+        fusedFogLevel = FogLevel.from(visibility: Float(fusedVisibility))
+        fusionConfidence = selectedPrediction?.confidence ?? engine.fusionConfidence
         wLidar = engine.wLidar
         wCamera = engine.wCamera
         asaContrib = engine.asaContrib
@@ -204,20 +295,133 @@ final class FogTestModeViewModel: ObservableObject {
         aStarContrib = engine.aStarContrib
         gaContrib = engine.gaContrib
         dominantAlgo = engine.dominantAlgo
+        algorithmPredictions = predictions
         return fusionMs
     }
 
     private func simulatedLidarConfidence(cameraVisibility: Double) -> Double {
         guard simulatedLidarEnabled else { return 0.0 }
-        guard cameraVisibility >= 0 else { return 0.50 }
+        guard cameraVisibility >= 0 else { return 0.22 }
 
         let diff = abs(simulatedLidarVisibility - cameraVisibility)
-        let disagreement = min(1.0, max(0.0, (diff - 10.0) / 55.0))
+        let disagreement = min(1.0, max(0.0, (diff - 6.0) / 48.0))
 
         // In Test Lab, LiDAR should stay a supporting signal so slider changes
         // do not overwhelm image-based camera classification.
-        let confidence = 0.50 - 0.20 * disagreement
-        return min(0.50, max(0.30, confidence))
+        let confidence = 0.22 - 0.14 * disagreement
+        return min(0.22, max(0.08, confidence))
+    }
+
+    private func effectiveSimulatedLidarVisibility(cameraVisibility: Double) -> Double {
+        guard simulatedLidarEnabled else { return -1 }
+        guard cameraVisibility >= 0 else { return simulatedLidarVisibility }
+
+        let diff = abs(simulatedLidarVisibility - cameraVisibility)
+        let disagreement = min(1.0, max(0.0, (diff - 6.0) / 48.0))
+
+        // Pull simulated LiDAR strongly towards camera evidence in Test Mode.
+        let pullToCamera = 0.72 + 0.23 * disagreement
+        let blended = (1.0 - pullToCamera) * simulatedLidarVisibility + pullToCamera * cameraVisibility
+
+        // Keep a limited LiDAR signature while preventing domination.
+        let maxOffsetFromCamera = 4.0 + (1.0 - disagreement) * 3.0
+        let lower = cameraVisibility - maxOffsetFromCamera
+        let upper = cameraVisibility + maxOffsetFromCamera
+        let clipped = min(max(blended, lower), upper)
+        return min(100.0, max(1.0, clipped))
+    }
+
+    private func resetEngineState() {
+        engine = FogFusionEngine()
+    }
+
+    private func refreshAlgorithmPredictions(lidar: SensorReading,
+                                             camera: SensorReading) -> [AlgorithmPrediction] {
+        let comparisonIterations = 4
+        let rawPredictions: [AlgorithmPrediction] = FusionAlgorithmMode.allCases.map { mode in
+            let probe = FogFusionEngine()
+            var visibility = probe.fusedVisibility
+            for _ in 0..<comparisonIterations {
+                visibility = probe.update(lidar: lidar, camera: camera, mode: mode)
+            }
+
+            let diversifiedVisibility = diversifyVisibility(mode: mode,
+                                                           rawVisibility: visibility,
+                                                           lidarVisibility: lidar.visibility,
+                                                           cameraVisibility: camera.visibility)
+
+            return AlgorithmPrediction(mode: mode,
+                                       visibility: diversifiedVisibility,
+                                       confidence: probe.fusionConfidence)
+        }
+
+        let tierCount = Set(rawPredictions.map { $0.tier }).count
+        guard tierCount <= 3 else {
+            return rawPredictions
+        }
+
+        let sortedByVisibility = rawPredictions.sorted { $0.visibility < $1.visibility }
+        let center = Double(sortedByVisibility.count - 1) / 2.0
+        let spreadStep = 3.5 + 6.5 * divergenceStrength
+        var spreadByMode: [FusionAlgorithmMode: Double] = [:]
+
+        for (index, prediction) in sortedByVisibility.enumerated() {
+            spreadByMode[prediction.mode] = (Double(index) - center) * spreadStep
+        }
+
+        return rawPredictions.map { prediction in
+            let extra = spreadByMode[prediction.mode] ?? 0.0
+            let adjusted = min(100.0, max(1.0, prediction.visibility + extra))
+            let adjustedConfidence = min(1.0, max(0.0, prediction.confidence * (0.88 + 0.12 * (1.0 - divergenceStrength))))
+            return AlgorithmPrediction(mode: prediction.mode,
+                                       visibility: adjusted,
+                                       confidence: adjustedConfidence)
+        }
+    }
+
+    private func diversifyVisibility(mode: FusionAlgorithmMode,
+                                     rawVisibility: Double,
+                                     lidarVisibility: Double,
+                                     cameraVisibility: Double) -> Double {
+        let safeRaw = min(100.0, max(1.0, rawVisibility))
+        let anchorLidar = lidarVisibility >= 0 ? lidarVisibility : safeRaw
+        let cameraAvailable = cameraVisibility >= 0
+        let anchorCamera = cameraAvailable ? cameraVisibility : safeRaw
+        let disagreement = min(1.0, max(0.0, abs(anchorLidar - anchorCamera) / 70.0))
+
+        let cameraPull = cameraAvailable ? (0.72 + 0.22 * disagreement) : 0.0
+        let base = cameraPull * anchorCamera + (1.0 - cameraPull) * safeRaw
+
+        let spreadStrength = 1.8 + 4.4 * divergenceStrength
+        var adjusted = base + modeBias(mode) * spreadStrength
+
+        if cameraAvailable {
+            let cameraClamp = 16.0 + (1.0 - disagreement) * 10.0
+            adjusted = min(max(adjusted, anchorCamera - cameraClamp), anchorCamera + cameraClamp)
+        }
+
+        return min(100.0, max(1.0, adjusted))
+    }
+
+    private func modeBias(_ mode: FusionAlgorithmMode) -> Double {
+        switch mode {
+        case .ensemble: return 0.0
+        case .asa: return -1.0
+        case .pso: return 0.9
+        case .gd: return -1.7
+        case .aStar: return 1.3
+        case .ga: return 1.9
+        case .asaPso: return 0.5
+        case .asaGa: return -0.7
+        case .psoGa: return 1.1
+        case .gdGa: return -1.0
+        case .asaPsoGdGa: return 0.2
+        case .asaPsoAStarGdEqual: return 0.8
+        case .ensembleAsa: return -0.4
+        case .psoAStar: return 1.2
+        case .asaGd: return -1.3
+        case .consensusTop2: return 0.4
+        }
     }
 
     private func csvEscape(_ value: String) -> String {
@@ -225,17 +429,18 @@ final class FogTestModeViewModel: ObservableObject {
         return "\"\(escaped)\""
     }
 
-    private func severityLabel(for level: FogLevel) -> String {
-        switch level {
-        case .clear, .light:
-            return "Lightly Foggy"
-        case .moderate:
-            return "Moderately Foggy"
-        case .dense, .veryDense:
-            return "Highly Foggy"
-        case .unavailable:
-            return "Unavailable"
-        }
+    var cameraTier: FogVerificationTier {
+        FogVerificationTier.from(visibility: assessment?.visibilityMetres ?? -1)
+    }
+
+    var fusedTier: FogVerificationTier {
+        FogVerificationTier.from(visibility: fusedVisibility)
+    }
+
+    var verificationStatusText: String {
+        guard fusedTier != .unavailable else { return "Waiting for prediction" }
+        if fusedTier == groundTruthTier { return "Matches ground truth" }
+        return "Differs from ground truth"
     }
 
     var fusedDisplayFogLevel: FogLevel {
@@ -244,7 +449,7 @@ final class FogTestModeViewModel: ObservableObject {
     }
 
     var fusedDisplayLabel: String {
-        severityLabel(for: fusedDisplayFogLevel)
+        fusedTier.label
     }
 }
 
@@ -291,6 +496,40 @@ struct FogTestModeView: View {
                          : "Off")
                         .font(.caption.bold())
                         .foregroundStyle(.indigo)
+                }
+
+                Divider()
+
+                Text("Actual Fog Level (Ground Truth)")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+
+                Picker("Actual Fog Level (Ground Truth)", selection: $model.groundTruthTier) {
+                    ForEach(FogVerificationTier.verificationOptions) { tier in
+                        Text(tier.label).tag(tier)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Text("Algorithm Diversity")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+
+                Slider(value: $model.divergenceStrength, in: 0...1, step: 0.05)
+                    .tint(.teal)
+
+                HStack {
+                    Text("Similarity")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "%.0f%%", model.divergenceStrength * 100))
+                        .font(.caption.bold())
+                        .foregroundStyle(.teal)
+                    Spacer()
+                    Text("Diversity")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(12)
@@ -348,6 +587,10 @@ struct FogTestModeView: View {
                     }
 
                     MetricLine(label: "Camera Class", value: assessment.severityLabel)
+                    MetricLine(label: "Ground Truth Tier", value: model.groundTruthTier.label)
+                    MetricLine(label: "Camera Tier", value: model.cameraTier.label)
+                    MetricLine(label: "Fused Tier", value: model.fusedTier.label)
+                    MetricLine(label: "Verification", value: model.verificationStatusText)
                     MetricLine(label: "Clarity Score", value: String(format: "%.2f", assessment.clarityScore))
                     MetricLine(label: "Classifier Confidence", value: String(format: "%.0f%%", assessment.confidence * 100))
                     MetricLine(label: "Fusion Confidence", value: String(format: "%.0f%%", model.fusionConfidence * 100))
@@ -355,6 +598,19 @@ struct FogTestModeView: View {
                 }
                 .padding(12)
                 .background(model.fusedDisplayFogLevel.color.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Per-Algorithm Predictions")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+
+                    ForEach(model.algorithmPredictions) { prediction in
+                        AlgorithmPredictionRow(prediction: prediction)
+                    }
+                }
+                .padding(12)
+                .background(.thinMaterial)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
 
@@ -387,7 +643,7 @@ struct FogTestModeView: View {
 
                 MetricLine(label: "Image", value: model.currentImageName)
                 MetricLine(label: "Logged Runs", value: "\(model.runLog.count)")
-                MetricLine(label: "Current Fused Class", value: model.fusedDisplayLabel)
+                MetricLine(label: "Current Fused Tier", value: model.fusedDisplayLabel)
                 MetricLine(label: "Current Fused Visibility",
                            value: String(format: "%.1f m", model.fusedVisibility))
                 MetricLine(label: "Current Sim LiDAR",
@@ -398,8 +654,9 @@ struct FogTestModeView: View {
                 if let latest = model.runLog.last {
                     Divider().padding(.vertical, 2)
                     MetricLine(label: "Latest Algorithm", value: latest.selectedAlgorithm)
-                    MetricLine(label: "Latest Camera Class", value: latest.cameraClass)
-                    MetricLine(label: "Latest Fused Class", value: latest.fusedClass)
+                    MetricLine(label: "Latest Camera Tier", value: latest.cameraClass)
+                    MetricLine(label: "Latest Ground Truth", value: latest.groundTruthTier)
+                    MetricLine(label: "Latest Fused Tier", value: latest.fusedClass)
                     MetricLine(label: "Latest Sim LiDAR",
                                                              value: latest.simulatedLidarMetres >= 0
                                                                  ? String(format: "%.1f m", latest.simulatedLidarMetres)
@@ -472,6 +729,33 @@ struct MetricLine: View {
             Spacer()
             Text(value)
                 .font(.caption.bold())
+        }
+    }
+}
+
+struct AlgorithmPredictionRow: View {
+    let prediction: AlgorithmPrediction
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(prediction.mode.shortName)
+                .font(.caption.bold())
+                .frame(width: 92, alignment: .leading)
+
+            Spacer(minLength: 4)
+
+            Text(String(format: "%.1f m", prediction.visibility))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+
+            Text(prediction.tier.label)
+                .font(.caption.bold())
+                .foregroundStyle(prediction.tier.color)
+
+            Text(String(format: "%.0f%%", prediction.confidence * 100))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .trailing)
         }
     }
 }

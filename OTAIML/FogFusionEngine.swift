@@ -46,6 +46,26 @@ struct SensorReading {
     let score:      Double   // confidence [0,1]: higher = more reliable this frame
 }
 
+enum FusionAlgorithmMode: String, CaseIterable, Identifiable {
+    case ensemble = "Ensemble"
+    case asa = "ASA"
+    case pso = "PSO"
+    case gd = "GD+Momentum"
+    case aStar = "A* Search"
+
+    var id: String { rawValue }
+
+    var shortName: String {
+        switch self {
+        case .ensemble: return "Ensemble"
+        case .asa: return "ASA"
+        case .pso: return "PSO"
+        case .gd: return "GD"
+        case .aStar: return "A*"
+        }
+    }
+}
+
 // MARK: - PSO Particle (private)
 
 private struct Particle {
@@ -73,6 +93,7 @@ final class FogFusionEngine: ObservableObject {
     @Published var asaContrib:   Double = 1.0 / 3.0
     @Published var psoContrib:   Double = 1.0 / 3.0
     @Published var gdContrib:    Double = 1.0 / 3.0
+    @Published var aStarContrib: Double = 0.0
     @Published var dominantAlgo: String = "Ensemble"
 
     // MARK: – ASA state
@@ -111,6 +132,22 @@ final class FogFusionEngine: ObservableObject {
     private let gdBeta: Double = 0.85    // momentum coefficient β
     private let gdEps:  Double = 0.01    // finite-difference step ε
 
+    // MARK: – A* best-first state
+
+    private struct SearchNode {
+        var theta: (Double, Double)
+        var g: Double   // cost-so-far (energy)
+        var h: Double   // heuristic
+        var f: Double { g + h }
+    }
+
+    private var aStarTheta: (Double, Double) = (0.0, 0.0)
+    private var aStarStep: Double = 0.35
+    private let aStarStepMin: Double = 0.05
+    private let aStarStepMax: Double = 1.20
+    private let aStarMaxExpansions = 14
+    private let aStarHeuristicWeight: Double = 0.08
+
     // MARK: – Init
 
     init() {
@@ -128,43 +165,89 @@ final class FogFusionEngine: ObservableObject {
 
     /// Feed new sensor readings; returns the ensemble-fused visibility (metres).
     @discardableResult
-    func update(lidar: SensorReading, camera: SensorReading) -> Double {
+    func update(lidar: SensorReading,
+                camera: SensorReading,
+                mode: FusionAlgorithmMode = .ensemble) -> Double {
 
-        // ── One step from each algorithm ─────────────────────────────────
-        let asaVis = stepASA(lidar: lidar, camera: camera)
-        let psoVis = stepPSO(lidar: lidar, camera: camera)
-        let gdVis  = stepGD( lidar: lidar, camera: camera)
+        let finalTheta: (Double, Double)
+        var wASA = 0.0
+        var wPSO = 0.0
+        var wGD = 0.0
+        var wAStar = 0.0
 
-        // ── Inverse-energy ensemble weights ──────────────────────────────
-        // weight_i = exp(−k·E_i); lower energy → more trust.
-        let k  = 8.0
-        let wa = exp(-k * energy(fused: asaVis, lidar: lidar, camera: camera))
-        let wp = exp(-k * energy(fused: psoVis, lidar: lidar, camera: camera))
-        let wg = exp(-k * energy(fused: gdVis,  lidar: lidar, camera: camera))
-        let ws = wa + wp + wg + 1e-12
-        let wASA = wa / ws;  let wPSO = wp / ws;  let wGD = wg / ws
+        switch mode {
+        case .ensemble:
+            // ── One step from each algorithm ─────────────────────────────
+            let asaVis = stepASA(lidar: lidar, camera: camera)
+            let psoVis = stepPSO(lidar: lidar, camera: camera)
+            let gdVis = stepGD(lidar: lidar, camera: camera)
+            let aStarVis = stepAStar(lidar: lidar, camera: camera)
 
-        // ── Ensemble θ ────────────────────────────────────────────────────
-        let eT0 = wASA * asaTheta.0 + wPSO * psoGlobalBest.0 + wGD * gdTheta.0
-        let eT1 = wASA * asaTheta.1 + wPSO * psoGlobalBest.1 + wGD * gdTheta.1
+            // ── Inverse-energy ensemble weights ──────────────────────────
+            let k = 8.0
+            let wa = exp(-k * energy(fused: asaVis,   lidar: lidar, camera: camera))
+            let wp = exp(-k * energy(fused: psoVis,   lidar: lidar, camera: camera))
+            let wg = exp(-k * energy(fused: gdVis,    lidar: lidar, camera: camera))
+            let wx = exp(-k * energy(fused: aStarVis, lidar: lidar, camera: camera))
+            let ws = wa + wp + wg + wx + 1e-12
 
-        let (wLf, wCf) = softmax((eT0, eT1))
-        let fusedFinal  = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
-        let level        = FogLevel.from(visibility: Float(fusedFinal))
+            wASA = wa / ws
+            wPSO = wp / ws
+            wGD = wg / ws
+            wAStar = wx / ws
 
-        // ── Dominant algorithm ────────────────────────────────────────────
-        let maxW = max(wASA, max(wPSO, wGD))
-        let dominant = maxW == wASA ? "ASA" : (maxW == wPSO ? "PSO" : "GD")
+            finalTheta = (
+                wASA * asaTheta.0 + wPSO * psoGlobalBest.0 + wGD * gdTheta.0 + wAStar * aStarTheta.0,
+                wASA * asaTheta.1 + wPSO * psoGlobalBest.1 + wGD * gdTheta.1 + wAStar * aStarTheta.1
+            )
+
+        case .asa:
+            _ = stepASA(lidar: lidar, camera: camera)
+            finalTheta = asaTheta
+            wASA = 1.0
+
+        case .pso:
+            _ = stepPSO(lidar: lidar, camera: camera)
+            finalTheta = psoGlobalBest
+            wPSO = 1.0
+
+        case .gd:
+            _ = stepGD(lidar: lidar, camera: camera)
+            finalTheta = gdTheta
+            wGD = 1.0
+
+        case .aStar:
+            _ = stepAStar(lidar: lidar, camera: camera)
+            finalTheta = aStarTheta
+            wAStar = 1.0
+        }
+
+        let (wLf, wCf) = softmax(finalTheta)
+        let fusedFinal = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+        let level = FogLevel.from(visibility: Float(fusedFinal))
+
+        let dominant: String
+        if mode == .ensemble {
+            dominant = [
+                ("ASA", wASA),
+                ("PSO", wPSO),
+                ("GD", wGD),
+                ("A*", wAStar)
+            ].max(by: { $0.1 < $1.1 })?.0 ?? "Ensemble"
+        } else {
+            dominant = mode.shortName
+        }
 
         // ── Publish ───────────────────────────────────────────────────────
         fusedVisibility = fusedFinal
-        fusedFogLevel   = level
-        wLidar          = wLf
-        wCamera         = wCf
-        asaContrib      = wASA
-        psoContrib      = wPSO
-        gdContrib       = wGD
-        dominantAlgo    = dominant
+        fusedFogLevel = level
+        wLidar = wLf
+        wCamera = wCf
+        asaContrib = wASA
+        psoContrib = wPSO
+        gdContrib = wGD
+        aStarContrib = wAStar
+        dominantAlgo = dominant
 
         return fusedFinal
     }
@@ -268,6 +351,61 @@ final class FogFusionEngine: ObservableObject {
         return fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
     }
 
+    // MARK: – A* best-first step
+
+    private func stepAStar(lidar: SensorReading, camera: SensorReading) -> Double {
+        let startEnergy = energyForTheta(aStarTheta, lidar: lidar, camera: camera)
+        var bestTheta = aStarTheta
+        var bestEnergy = startEnergy
+
+        var open: [SearchNode] = [
+            SearchNode(theta: aStarTheta, g: startEnergy, h: 0.0)
+        ]
+        var seen: Set<String> = [quantizedKey(aStarTheta, step: aStarStep)]
+
+        let dirs: [(Double, Double)] = [
+            (1, 0), (-1, 0), (0, 1), (0, -1),
+            (1, 1), (1, -1), (-1, 1), (-1, -1)
+        ]
+
+        var expansions = 0
+        while !open.isEmpty && expansions < aStarMaxExpansions {
+            open.sort { $0.f < $1.f }
+            let node = open.removeFirst()
+            expansions += 1
+
+            if node.g < bestEnergy {
+                bestEnergy = node.g
+                bestTheta = node.theta
+            }
+
+            for dir in dirs {
+                let next = (
+                    node.theta.0 + dir.0 * aStarStep,
+                    node.theta.1 + dir.1 * aStarStep
+                )
+                let key = quantizedKey(next, step: aStarStep)
+                if seen.contains(key) { continue }
+                seen.insert(key)
+
+                let g = energyForTheta(next, lidar: lidar, camera: camera)
+                let h = aStarHeuristicWeight * hypot(next.0 - aStarTheta.0,
+                                                     next.1 - aStarTheta.1)
+                open.append(SearchNode(theta: next, g: g, h: h))
+            }
+        }
+
+        if bestEnergy < startEnergy - 1e-4 {
+            aStarTheta = bestTheta
+            aStarStep = min(aStarStep * 1.05, aStarStepMax)
+        } else {
+            aStarStep = max(aStarStep * 0.90, aStarStepMin)
+        }
+
+        let (wLf, wCf) = softmax(aStarTheta)
+        return fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+    }
+
     // MARK: – Shared helpers
 
     private func fusedEstimate(wL: Double, wC: Double,
@@ -285,6 +423,21 @@ final class FogFusionEngine: ObservableObject {
         if lidar.visibility  >= 0 { let d = fused-lidar.visibility;  e += lidar.score  * d*d; n += lidar.score  }
         if camera.visibility >= 0 { let d = fused-camera.visibility; e += camera.score * d*d; n += camera.score }
         return n > 0 ? e / n : 0
+    }
+
+    private func energyForTheta(_ theta: (Double, Double),
+                                lidar: SensorReading,
+                                camera: SensorReading) -> Double {
+        let (wL, wC) = softmax(theta)
+        let fused = fusedEstimate(wL: wL, wC: wC, lidar: lidar, camera: camera)
+        return energy(fused: fused, lidar: lidar, camera: camera)
+    }
+
+    private func quantizedKey(_ theta: (Double, Double), step: Double) -> String {
+        let safeStep = max(step, 1e-5)
+        let q0 = Int((theta.0 / safeStep).rounded())
+        let q1 = Int((theta.1 / safeStep).rounded())
+        return "\(q0)|\(q1)"
     }
 
     private func softmax(_ t: (Double, Double)) -> (Double, Double) {

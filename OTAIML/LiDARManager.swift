@@ -107,6 +107,7 @@ class LiDARManager: NSObject, ObservableObject {
     @Published var asaContrib:   Double = 1.0 / 3.0
     @Published var psoContrib:   Double = 1.0 / 3.0
     @Published var gdContrib:    Double = 1.0 / 3.0
+    @Published var aStarContrib: Double = 0.0
     @Published var dominantAlgo: String = "Ensemble"
 
     // MARK: Sub-managers
@@ -239,6 +240,7 @@ class LiDARManager: NSObject, ObservableObject {
         asaContrib      = fusionEngine.asaContrib
         psoContrib      = fusionEngine.psoContrib
         gdContrib       = fusionEngine.gdContrib
+        aStarContrib    = fusionEngine.aStarContrib
         dominantAlgo    = fusionEngine.dominantAlgo
     }
 }

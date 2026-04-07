@@ -12,6 +12,13 @@ import Combine
 
 // MARK: - Root View
 
+enum AppMode: String, CaseIterable, Identifiable {
+    case live = "Live Monitor"
+    case testLab = "Test Lab"
+
+    var id: String { rawValue }
+}
+
 struct ContentView: View {
 
     @StateObject private var locationManager = LocationManager()
@@ -29,6 +36,7 @@ struct ContentView: View {
     @State private var showLightFogPopup = false
     @State private var previousFogLevel: FogLevel = .unavailable
     @State private var lastLightFogPopupAt: Date = .distantPast
+    @State private var appMode: AppMode = .live
 
     private let lightFogPopupCooldown: TimeInterval = 12.0
 
@@ -40,44 +48,56 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 20) {
 
-                    BLEStatusRow(bleManager: bleManager)
-
-                    if let warning = warningSystem.primaryWarning {
-                        EarlyWarningBanner(warning: warning)
+                    Picker("Mode", selection: $appMode) {
+                        ForEach(AppMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
                     }
+                    .pickerStyle(.segmented)
 
-                    MyStatusCard(
-                        speedKmh:        displaySpeedKmh,
-                        heading:         displayHeading,
-                        isSpeedValid:    simMode || locationManager.isSpeedValid,
-                        fogLevel:        simMode ? FogLevel.from(visibility: Float(simVisibility))
-                                                  : lidarManager.fogLevel,
-                        visibilityRange: simMode ? simVisibility
-                                                  : lidarManager.visibilityRange,
-                        lidarAvailable:  lidarManager.isAvailable,
-                        lidarVis:        lidarManager.lidarVisibility,
-                        cameraVis:       lidarManager.cameraVisibility,
-                        wLidar:          lidarManager.wLidar,
-                        wCamera:         lidarManager.wCamera,
-                        simMode:         $simMode,
-                        simSpeed:        $simSpeed,
-                        simHeading:      $simHeading,
-                        simVisibility:   $simVisibility,
-                        locationManager: locationManager
-                    )
+                    if appMode == .live {
+                        BLEStatusRow(bleManager: bleManager)
 
-                    SensorFeedCard(lidar: lidarManager)
+                        if let warning = warningSystem.primaryWarning {
+                            EarlyWarningBanner(warning: warning)
+                        }
 
-                    NearbyDevicesSection(
-                        peers:  bleManager.peers,
-                        myLat:  locationManager.latitude,
-                        myLon:  locationManager.longitude,
-                        warningLookup: warningSystem.warningsByPeer
-                    )
+                        MyStatusCard(
+                            speedKmh:        displaySpeedKmh,
+                            heading:         displayHeading,
+                            isSpeedValid:    simMode || locationManager.isSpeedValid,
+                            fogLevel:        simMode ? FogLevel.from(visibility: Float(simVisibility))
+                                                      : lidarManager.fogLevel,
+                            visibilityRange: simMode ? simVisibility
+                                                      : lidarManager.visibilityRange,
+                            lidarAvailable:  lidarManager.isAvailable,
+                            lidarVis:        lidarManager.lidarVisibility,
+                            cameraVis:       lidarManager.cameraVisibility,
+                            wLidar:          lidarManager.wLidar,
+                            wCamera:         lidarManager.wCamera,
+                            simMode:         $simMode,
+                            simSpeed:        $simSpeed,
+                            simHeading:      $simHeading,
+                            simVisibility:   $simVisibility,
+                            locationManager: locationManager,
+                            selectedAlgorithm: lidarManager.dominantAlgo
+                        )
+
+                        SensorFeedCard(lidar: lidarManager)
+
+                        NearbyDevicesSection(
+                            peers:  bleManager.peers,
+                            myLat:  locationManager.latitude,
+                            myLon:  locationManager.longitude,
+                            warningLookup: warningSystem.warningsByPeer
+                        )
+                    } else {
+                        FogTestModeView()
+                    }
                 }
                 .padding()
             }
-            .navigationTitle("🌫️ Fog Detection")
+            .navigationTitle(appMode == .live ? "🌫️ Fog Detection" : "🧪 Fog Test Lab")
             .navigationBarTitleDisplayMode(.large)
         }
         .alert("Be Cautious", isPresented: $showLightFogPopup) {
@@ -105,7 +125,7 @@ struct ContentView: View {
         .onReceive(lidarManager.$visibilityRange)    { _ in pushToBLE() }
         .onReceive(lidarManager.$fogLevel)           { level in
             refreshWarnings()
-            if !simMode { maybeShowLightFogPopup(for: level) }
+            if appMode == .live && !simMode { maybeShowLightFogPopup(for: level) }
         }
         .onReceive(bleManager.$peers)                { _ in refreshWarnings() }
         .onReceive(warningTicker)                    { now in refreshWarnings(now: now) }
@@ -128,6 +148,7 @@ struct ContentView: View {
     }
 
     private func pushToBLE() {
+        guard appMode == .live else { return }
         let v   = simMode ? Float(simSpeed / 3.6) : Float(locationManager.speed)
         let h   = simMode ? Float(simHeading)     : Float(locationManager.heading)
         // In sim mode use the manual fog slider; otherwise use fused sensor output
@@ -141,6 +162,20 @@ struct ContentView: View {
     }
 
     private func refreshWarnings(now: Date = .now) {
+        guard appMode == .live else {
+            warningSystem.update(
+                mySpeedMps: 0,
+                myHeadingDeg: 0,
+                myVisibilityMetres: 100,
+                myFogLevel: .clear,
+                myLatitude: locationManager.latitude,
+                myLongitude: locationManager.longitude,
+                peers: [],
+                now: now
+            )
+            return
+        }
+
         let mySpeed = simMode ? simSpeed / 3.6 : locationManager.speed
         let myHeading = simMode ? simHeading : locationManager.heading
         let myVisibility = simMode ? simVisibility : lidarManager.visibilityRange
@@ -161,6 +196,7 @@ struct ContentView: View {
     }
 
     private func maybeShowLightFogPopup(for level: FogLevel, now: Date = .now) {
+        guard appMode == .live else { return }
         defer { previousFogLevel = level }
         guard level == .light else { return }
         let enteredLightFog = previousFogLevel != .light
@@ -234,6 +270,7 @@ struct MyStatusCard: View {
     @Binding var simHeading:    Double
     @Binding var simVisibility: Double
     @ObservedObject var locationManager: LocationManager
+    let selectedAlgorithm: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -273,7 +310,8 @@ struct MyStatusCard: View {
                          lidarVis: lidarVis,
                          cameraVis: cameraVis,
                          wLidar: wLidar,
-                         wCamera: wCamera)
+                         wCamera: wCamera,
+                         selectedAlgorithm: selectedAlgorithm)
 
             // Simulation sliders
             if simMode {
@@ -357,6 +395,7 @@ struct FogGaugeTile: View {
     let cameraVis:       Double
     let wLidar:          Double
     let wCamera:         Double
+    let selectedAlgorithm: String
 
     @State private var showBreakdown = false
 
@@ -430,7 +469,9 @@ struct FogGaugeTile: View {
                     HStack(spacing: 4) {
                         Image(systemName: "waveform.path.ecg")
                             .font(.caption2).foregroundStyle(.secondary)
-                        Text("ASA optimising weights in real-time")
+                        Text(selectedAlgorithm == "Ensemble"
+                             ? "Ensemble mode active"
+                             : "\(selectedAlgorithm) mode active")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding(.top, 2)

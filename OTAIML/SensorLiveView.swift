@@ -88,13 +88,14 @@ struct DepthHeatmapView: View {
 
 // MARK: - Algorithm contribution bar
 
-/// Three-segment bar visualising how much each fusion algorithm
-/// contributed to the current fused estimate (ASA / PSO / GD).
+/// Four-segment bar visualising how much each fusion algorithm
+/// contributed to the current fused estimate (ASA / PSO / GD / A*).
 /// Segment widths are proportional to inverse-energy weights.
 struct AlgoContribBar: View {
     let asa:      Double    // ∈ [0, 1]; three values should sum to ≈1
     let pso:      Double
     let gd:       Double
+    let aStar:    Double
     let dominant: String    // "ASA" | "PSO" | "GD"
 
     var body: some View {
@@ -114,6 +115,7 @@ struct AlgoContribBar: View {
                     algoSegment("ASA", color: .blue,   frac: asa, total: geo.size.width)
                     algoSegment("PSO", color: .green,  frac: pso, total: geo.size.width)
                     algoSegment("GD",  color: .orange, frac: gd,  total: geo.size.width)
+                    algoSegment("A*",  color: .indigo, frac: aStar, total: geo.size.width)
                 }
             }
             .frame(height: 20)
@@ -125,6 +127,8 @@ struct AlgoContribBar: View {
                 Text(String(format: "PSO %.0f%%", pso * 100)).font(.system(size: 9)).foregroundStyle(.green)
                 Spacer()
                 Text(String(format: "GD  %.0f%%",  gd  * 100)).font(.system(size: 9)).foregroundStyle(.orange)
+                Spacer()
+                Text(String(format: "A* %.0f%%", aStar * 100)).font(.system(size: 9)).foregroundStyle(.indigo)
             }
         }
     }
@@ -209,6 +213,7 @@ struct SensorFeedCard: View {
             AlgoContribBar(asa:      lidar.asaContrib,
                            pso:      lidar.psoContrib,
                            gd:       lidar.gdContrib,
+                           aStar:    lidar.aStarContrib,
                            dominant: lidar.dominantAlgo)
         }
         .padding()

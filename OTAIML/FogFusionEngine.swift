@@ -491,7 +491,17 @@ final class FogFusionEngine: ObservableObject {
         let finalTheta = weightedTheta(asa: wASA, pso: wPSO, gd: wGD, aStar: wAStar, ga: wGA)
 
         let (wLf, wCf) = softmax(finalTheta)
-        let fusedFinal = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+        let fusedRaw = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+        let fusedFinal = calibratedFusedVisibility(
+            rawFused: fusedRaw,
+            lidar: lidar,
+            camera: camera,
+            asaWeight: wASA,
+            psoWeight: wPSO,
+            gdWeight: wGD,
+            aStarWeight: wAStar,
+            gaWeight: wGA
+        )
         let level = FogLevel.from(visibility: Float(fusedFinal))
 
         let dominant: String
@@ -754,6 +764,84 @@ final class FogFusionEngine: ObservableObject {
     }
 
     // MARK: – Shared helpers
+
+    private struct CameraOnlyCalibrationProfile {
+        let gain: Double
+        let bias: Double
+        let curve: Double
+        let anchorToCamera: Double
+    }
+
+    private func calibratedFusedVisibility(rawFused: Double,
+                                           lidar: SensorReading,
+                                           camera: SensorReading,
+                                           asaWeight: Double,
+                                           psoWeight: Double,
+                                           gdWeight: Double,
+                                           aStarWeight: Double,
+                                           gaWeight: Double) -> Double {
+        let lidarAvailable = lidar.visibility >= 0
+        let cameraAvailable = camera.visibility >= 0
+
+        guard !lidarAvailable && cameraAvailable else {
+            return rawFused
+        }
+
+        let profile = cameraOnlyCalibrationProfile(
+            asaWeight: asaWeight,
+            psoWeight: psoWeight,
+            gdWeight: gdWeight,
+            aStarWeight: aStarWeight,
+            gaWeight: gaWeight
+        )
+        return applyCameraOnlyProfile(cameraVisibility: camera.visibility, profile: profile)
+    }
+
+    private func cameraOnlyCalibrationProfile(asaWeight: Double,
+                                              psoWeight: Double,
+                                              gdWeight: Double,
+                                              aStarWeight: Double,
+                                              gaWeight: Double) -> CameraOnlyCalibrationProfile {
+        let total = asaWeight + psoWeight + gdWeight + aStarWeight + gaWeight
+        guard total > 1e-9 else {
+            return CameraOnlyCalibrationProfile(gain: 1.0, bias: 0.0, curve: 1.0, anchorToCamera: 0.80)
+        }
+
+        let wASA = asaWeight / total
+        let wPSO = psoWeight / total
+        let wGD = gdWeight / total
+        let wAStar = aStarWeight / total
+        let wGA = gaWeight / total
+
+        let asa = CameraOnlyCalibrationProfile(gain: 0.995, bias: 1.20, curve: 1.03, anchorToCamera: 0.82)
+        let pso = CameraOnlyCalibrationProfile(gain: 1.030, bias: -0.80, curve: 0.97, anchorToCamera: 0.78)
+        let gd = CameraOnlyCalibrationProfile(gain: 1.010, bias: 0.30, curve: 1.00, anchorToCamera: 0.84)
+        let aStar = CameraOnlyCalibrationProfile(gain: 0.985, bias: 1.70, curve: 1.05, anchorToCamera: 0.80)
+        let ga = CameraOnlyCalibrationProfile(gain: 1.050, bias: -1.20, curve: 0.95, anchorToCamera: 0.76)
+
+        return CameraOnlyCalibrationProfile(
+            gain: wASA * asa.gain + wPSO * pso.gain + wGD * gd.gain + wAStar * aStar.gain + wGA * ga.gain,
+            bias: wASA * asa.bias + wPSO * pso.bias + wGD * gd.bias + wAStar * aStar.bias + wGA * ga.bias,
+            curve: wASA * asa.curve + wPSO * pso.curve + wGD * gd.curve + wAStar * aStar.curve + wGA * ga.curve,
+            anchorToCamera: wASA * asa.anchorToCamera
+                + wPSO * pso.anchorToCamera
+                + wGD * gd.anchorToCamera
+                + wAStar * aStar.anchorToCamera
+                + wGA * ga.anchorToCamera
+        )
+    }
+
+    private func applyCameraOnlyProfile(cameraVisibility: Double,
+                                        profile: CameraOnlyCalibrationProfile) -> Double {
+        let bounded = min(100.0, max(0.0, cameraVisibility))
+        let normalized = bounded / 100.0
+        let curved = pow(normalized, max(0.70, min(1.35, profile.curve)))
+        let adjusted = (curved * 100.0) * profile.gain + profile.bias
+
+        let anchor = min(0.92, max(0.62, profile.anchorToCamera))
+        let blended = anchor * bounded + (1.0 - anchor) * adjusted
+        return min(100.0, max(0.0, blended))
+    }
 
     private func fusedEstimate(wL: Double, wC: Double,
                                 lidar: SensorReading, camera: SensorReading) -> Double {

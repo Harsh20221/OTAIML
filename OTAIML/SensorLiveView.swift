@@ -89,13 +89,13 @@ struct DepthHeatmapView: View {
 // MARK: - Algorithm contribution bar
 
 /// Four-segment bar visualising how much each fusion algorithm
-/// contributed to the current fused estimate (ASA / PSO / GD / A*).
+/// contributed to the current fused estimate (ASA / PSO / GD / GA).
 /// Segment widths are proportional to inverse-energy weights.
 struct AlgoContribBar: View {
     let asa:      Double    // ∈ [0, 1]; three values should sum to ≈1
     let pso:      Double
     let gd:       Double
-    let aStar:    Double
+    let ga:       Double
     let dominant: String    // "ASA" | "PSO" | "GD"
 
     var body: some View {
@@ -115,7 +115,7 @@ struct AlgoContribBar: View {
                     algoSegment("ASA", color: .blue,   frac: asa, total: geo.size.width)
                     algoSegment("PSO", color: .green,  frac: pso, total: geo.size.width)
                     algoSegment("GD",  color: .orange, frac: gd,  total: geo.size.width)
-                    algoSegment("A*",  color: .indigo, frac: aStar, total: geo.size.width)
+                    algoSegment("GA",  color: .indigo, frac: ga, total: geo.size.width)
                 }
             }
             .frame(height: 20)
@@ -128,7 +128,7 @@ struct AlgoContribBar: View {
                 Spacer()
                 Text(String(format: "GD  %.0f%%",  gd  * 100)).font(.system(size: 9)).foregroundStyle(.orange)
                 Spacer()
-                Text(String(format: "A* %.0f%%", aStar * 100)).font(.system(size: 9)).foregroundStyle(.indigo)
+                Text(String(format: "GA %.0f%%", ga * 100)).font(.system(size: 9)).foregroundStyle(.indigo)
             }
         }
     }
@@ -213,7 +213,7 @@ struct SensorFeedCard: View {
             AlgoContribBar(asa:      lidar.asaContrib,
                            pso:      lidar.psoContrib,
                            gd:       lidar.gdContrib,
-                           aStar:    lidar.aStarContrib,
+                           ga:       lidar.gaContrib,
                            dominant: lidar.dominantAlgo)
         }
         .padding()

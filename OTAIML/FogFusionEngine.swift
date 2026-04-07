@@ -52,7 +52,12 @@ enum FusionAlgorithmMode: String, CaseIterable, Identifiable {
     case pso = "PSO"
     case gd = "GD+Momentum"
     case aStar = "A* Search"
+    case ga = "GA"
     case asaPso = "ASA + PSO"
+    case asaGa = "ASA + GA"
+    case psoGa = "PSO + GA"
+    case gdGa = "GD + GA"
+    case asaPsoGdGa = "ASA + PSO + GD + GA"
     case asaPsoAStarGdEqual = "ASA + PSO + A* + GD (Equal)"
     case ensembleAsa = "Ensemble + ASA"
     case psoAStar = "PSO + A*"
@@ -68,7 +73,12 @@ enum FusionAlgorithmMode: String, CaseIterable, Identifiable {
         case .pso: return "PSO"
         case .gd: return "GD"
         case .aStar: return "A*"
+        case .ga: return "GA"
         case .asaPso: return "ASA+PSO"
+        case .asaGa: return "ASA+GA"
+        case .psoGa: return "PSO+GA"
+        case .gdGa: return "GD+GA"
+        case .asaPsoGdGa: return "ASA+PSO+GD+GA"
         case .asaPsoAStarGdEqual: return "4-Way Equal"
         case .ensembleAsa: return "Ens+ASA"
         case .psoAStar: return "PSO+A*"
@@ -85,6 +95,11 @@ private struct Particle {
     var vel:        (Double, Double)    // velocity in θ-space
     var pBest:      (Double, Double)    // personal best position
     var pBestEnergy: Double = .infinity
+}
+
+private struct GAChromosome {
+    var theta: (Double, Double)
+    var energy: Double
 }
 
 // MARK: - FogFusionEngine
@@ -106,6 +121,7 @@ final class FogFusionEngine: ObservableObject {
     @Published var psoContrib:   Double = 1.0 / 3.0
     @Published var gdContrib:    Double = 1.0 / 3.0
     @Published var aStarContrib: Double = 0.0
+    @Published var gaContrib:    Double = 0.0
     @Published var dominantAlgo: String = "Ensemble"
 
     // MARK: – ASA state
@@ -160,10 +176,24 @@ final class FogFusionEngine: ObservableObject {
     private let aStarMaxExpansions = 14
     private let aStarHeuristicWeight: Double = 0.08
 
+    // MARK: – GA state
+
+    private var gaPopulation: [(Double, Double)] = []
+    private var gaBestTheta: (Double, Double) = (0.0, 0.0)
+    private var gaBestEnergy: Double = .infinity
+    private var gaMutationSigma: Double = 0.20
+
+    private let gaPopulationSize = 12
+    private let gaEliteCount = 3
+    private let gaMutationRate = 0.25
+    private let gaMutationSigmaMin: Double = 0.03
+    private let gaMutationSigmaMax: Double = 0.60
+
     // MARK: – Init
 
     init() {
         initPSO()
+        initGA()
     }
 
     private func initPSO() {
@@ -171,6 +201,65 @@ final class FogFusionEngine: ObservableObject {
             let p = (Double.random(in: -1.5...1.5), Double.random(in: -1.5...1.5))
             return Particle(pos: p, vel: (0, 0), pBest: p)
         }
+    }
+
+    private func initGA() {
+        gaPopulation = (0..<gaPopulationSize).map { _ in
+            (Double.random(in: -1.5...1.5), Double.random(in: -1.5...1.5))
+        }
+    }
+
+    @discardableResult
+    func updateLiveMonitor(lidar: SensorReading, camera: SensorReading) -> Double {
+        let asaVis = stepASA(lidar: lidar, camera: camera)
+        let psoVis = stepPSO(lidar: lidar, camera: camera)
+        let gdVis = stepGD(lidar: lidar, camera: camera)
+        let gaVis = stepGA(lidar: lidar, camera: camera)
+
+        let weights = inverseEnergyWeights(
+            items: [
+                ("ASA", asaVis),
+                ("PSO", psoVis),
+                ("GD", gdVis),
+                ("GA", gaVis)
+            ],
+            lidar: lidar,
+            camera: camera
+        )
+
+        let wASA = weights["ASA"] ?? 0.0
+        let wPSO = weights["PSO"] ?? 0.0
+        let wGD = weights["GD"] ?? 0.0
+        let wGA = weights["GA"] ?? 0.0
+
+        let finalTheta = (
+            wASA * asaTheta.0 + wPSO * psoGlobalBest.0 + wGD * gdTheta.0 + wGA * gaBestTheta.0,
+            wASA * asaTheta.1 + wPSO * psoGlobalBest.1 + wGD * gdTheta.1 + wGA * gaBestTheta.1
+        )
+
+        let (wLf, wCf) = softmax(finalTheta)
+        let fusedFinal = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
+        let level = FogLevel.from(visibility: Float(fusedFinal))
+
+        let dominant = [
+            ("ASA", wASA),
+            ("PSO", wPSO),
+            ("GD", wGD),
+            ("GA", wGA)
+        ].max(by: { $0.1 < $1.1 })?.0 ?? "Ensemble"
+
+        fusedVisibility = fusedFinal
+        fusedFogLevel = level
+        wLidar = wLf
+        wCamera = wCf
+        asaContrib = wASA
+        psoContrib = wPSO
+        gdContrib = wGD
+        aStarContrib = 0.0
+        gaContrib = wGA
+        dominantAlgo = dominant
+
+        return fusedFinal
     }
 
     // MARK: – Public API
@@ -184,6 +273,7 @@ final class FogFusionEngine: ObservableObject {
         var wPSO = 0.0
         var wGD = 0.0
         var wAStar = 0.0
+        var wGA = 0.0
 
         switch mode {
         case .ensemble:
@@ -192,12 +282,14 @@ final class FogFusionEngine: ObservableObject {
             let psoVis = stepPSO(lidar: lidar, camera: camera)
             let gdVis = stepGD(lidar: lidar, camera: camera)
             let aStarVis = stepAStar(lidar: lidar, camera: camera)
+            let gaVis = stepGA(lidar: lidar, camera: camera)
             let weights = inverseEnergyWeights(
                 items: [
                     ("ASA", asaVis),
                     ("PSO", psoVis),
                     ("GD", gdVis),
-                    ("A*", aStarVis)
+                    ("A*", aStarVis),
+                    ("GA", gaVis)
                 ],
                 lidar: lidar,
                 camera: camera
@@ -206,6 +298,7 @@ final class FogFusionEngine: ObservableObject {
             wPSO = weights["PSO"] ?? 0.0
             wGD = weights["GD"] ?? 0.0
             wAStar = weights["A*"] ?? 0.0
+            wGA = weights["GA"] ?? 0.0
 
         case .asa:
             _ = stepASA(lidar: lidar, camera: camera)
@@ -223,6 +316,10 @@ final class FogFusionEngine: ObservableObject {
             _ = stepAStar(lidar: lidar, camera: camera)
             wAStar = 1.0
 
+        case .ga:
+            _ = stepGA(lidar: lidar, camera: camera)
+            wGA = 1.0
+
         case .asaPso:
             let asaVis = stepASA(lidar: lidar, camera: camera)
             let psoVis = stepPSO(lidar: lidar, camera: camera)
@@ -233,6 +330,59 @@ final class FogFusionEngine: ObservableObject {
             )
             wASA = weights["ASA"] ?? 0.0
             wPSO = weights["PSO"] ?? 0.0
+
+        case .asaGa:
+            let asaVis = stepASA(lidar: lidar, camera: camera)
+            let gaVis = stepGA(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [("ASA", asaVis), ("GA", gaVis)],
+                lidar: lidar,
+                camera: camera
+            )
+            wASA = weights["ASA"] ?? 0.0
+            wGA = weights["GA"] ?? 0.0
+
+        case .psoGa:
+            let psoVis = stepPSO(lidar: lidar, camera: camera)
+            let gaVis = stepGA(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [("PSO", psoVis), ("GA", gaVis)],
+                lidar: lidar,
+                camera: camera
+            )
+            wPSO = weights["PSO"] ?? 0.0
+            wGA = weights["GA"] ?? 0.0
+
+        case .gdGa:
+            let gdVis = stepGD(lidar: lidar, camera: camera)
+            let gaVis = stepGA(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [("GD", gdVis), ("GA", gaVis)],
+                lidar: lidar,
+                camera: camera
+            )
+            wGD = weights["GD"] ?? 0.0
+            wGA = weights["GA"] ?? 0.0
+
+        case .asaPsoGdGa:
+            let asaVis = stepASA(lidar: lidar, camera: camera)
+            let psoVis = stepPSO(lidar: lidar, camera: camera)
+            let gdVis = stepGD(lidar: lidar, camera: camera)
+            let gaVis = stepGA(lidar: lidar, camera: camera)
+            let weights = inverseEnergyWeights(
+                items: [
+                    ("ASA", asaVis),
+                    ("PSO", psoVis),
+                    ("GD", gdVis),
+                    ("GA", gaVis)
+                ],
+                lidar: lidar,
+                camera: camera
+            )
+            wASA = weights["ASA"] ?? 0.0
+            wPSO = weights["PSO"] ?? 0.0
+            wGD = weights["GD"] ?? 0.0
+            wGA = weights["GA"] ?? 0.0
 
         case .asaPsoAStarGdEqual:
             _ = stepASA(lidar: lidar, camera: camera)
@@ -249,12 +399,14 @@ final class FogFusionEngine: ObservableObject {
             let psoVis = stepPSO(lidar: lidar, camera: camera)
             let gdVis = stepGD(lidar: lidar, camera: camera)
             let aStarVis = stepAStar(lidar: lidar, camera: camera)
+            let gaVis = stepGA(lidar: lidar, camera: camera)
             let weights = inverseEnergyWeights(
                 items: [
                     ("ASA", asaVis),
                     ("PSO", psoVis),
                     ("GD", gdVis),
-                    ("A*", aStarVis)
+                    ("A*", aStarVis),
+                    ("GA", gaVis)
                 ],
                 lidar: lidar,
                 camera: camera
@@ -265,6 +417,7 @@ final class FogFusionEngine: ObservableObject {
             wPSO = 0.60 * (weights["PSO"] ?? 0.0)
             wGD = 0.60 * (weights["GD"] ?? 0.0)
             wAStar = 0.60 * (weights["A*"] ?? 0.0)
+            wGA = 0.60 * (weights["GA"] ?? 0.0)
 
         case .psoAStar:
             let psoVis = stepPSO(lidar: lidar, camera: camera)
@@ -293,12 +446,14 @@ final class FogFusionEngine: ObservableObject {
             let psoVis = stepPSO(lidar: lidar, camera: camera)
             let gdVis = stepGD(lidar: lidar, camera: camera)
             let aStarVis = stepAStar(lidar: lidar, camera: camera)
+            let gaVis = stepGA(lidar: lidar, camera: camera)
             let weights = inverseEnergyWeights(
                 items: [
                     ("ASA", asaVis),
                     ("PSO", psoVis),
                     ("GD", gdVis),
-                    ("A*", aStarVis)
+                    ("A*", aStarVis),
+                    ("GA", gaVis)
                 ],
                 lidar: lidar,
                 camera: camera
@@ -313,18 +468,20 @@ final class FogFusionEngine: ObservableObject {
                     case "PSO": wPSO = normalized
                     case "GD": wGD = normalized
                     case "A*": wAStar = normalized
+                    case "GA": wGA = normalized
                     default: break
                     }
                 }
             } else {
-                wASA = 0.25
-                wPSO = 0.25
-                wGD = 0.25
-                wAStar = 0.25
+                wASA = 0.20
+                wPSO = 0.20
+                wGD = 0.20
+                wAStar = 0.20
+                wGA = 0.20
             }
         }
 
-        let finalTheta = weightedTheta(asa: wASA, pso: wPSO, gd: wGD, aStar: wAStar)
+        let finalTheta = weightedTheta(asa: wASA, pso: wPSO, gd: wGD, aStar: wAStar, ga: wGA)
 
         let (wLf, wCf) = softmax(finalTheta)
         let fusedFinal = fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
@@ -332,14 +489,15 @@ final class FogFusionEngine: ObservableObject {
 
         let dominant: String
         switch mode {
-        case .asa, .pso, .gd, .aStar:
+        case .asa, .pso, .gd, .aStar, .ga:
             dominant = mode.shortName
         default:
             dominant = [
                 ("ASA", wASA),
                 ("PSO", wPSO),
                 ("GD", wGD),
-                ("A*", wAStar)
+                ("A*", wAStar),
+                ("GA", wGA)
             ].max(by: { $0.1 < $1.1 })?.0 ?? "Ensemble"
         }
 
@@ -352,6 +510,7 @@ final class FogFusionEngine: ObservableObject {
         psoContrib = wPSO
         gdContrib = wGD
         aStarContrib = wAStar
+        gaContrib = wGA
         dominantAlgo = dominant
 
         return fusedFinal
@@ -511,6 +670,76 @@ final class FogFusionEngine: ObservableObject {
         return fusedEstimate(wL: wLf, wC: wCf, lidar: lidar, camera: camera)
     }
 
+    // MARK: – GA step
+
+    private func stepGA(lidar: SensorReading, camera: SensorReading) -> Double {
+        if gaPopulation.isEmpty {
+            initGA()
+        }
+
+        var scored = gaPopulation.map { theta in
+            GAChromosome(theta: theta,
+                         energy: energyForTheta(theta, lidar: lidar, camera: camera))
+        }
+        scored.sort { $0.energy < $1.energy }
+
+        if let best = scored.first, best.energy < gaBestEnergy {
+            gaBestEnergy = best.energy
+            gaBestTheta = best.theta
+        }
+
+        let eliteCount = min(gaEliteCount, scored.count)
+        var nextPopulation: [(Double, Double)] = scored.prefix(eliteCount).map { $0.theta }
+
+        while nextPopulation.count < gaPopulationSize {
+            let p1 = gaTournamentPick(scored)
+            let p2 = gaTournamentPick(scored)
+            var child = gaBlendCrossover(p1, p2)
+            if Double.random(in: 0..<1) < gaMutationRate {
+                child = (
+                    child.0 + sampleGaussian() * gaMutationSigma,
+                    child.1 + sampleGaussian() * gaMutationSigma
+                )
+            }
+            nextPopulation.append(child)
+        }
+
+        if let worst = scored.last, let best = scored.first {
+            let spread = max(0.0, worst.energy - best.energy)
+            if spread < 0.01 {
+                gaMutationSigma = min(gaMutationSigma * 1.12, gaMutationSigmaMax)
+            } else {
+                gaMutationSigma = max(gaMutationSigma * 0.95, gaMutationSigmaMin)
+            }
+        }
+
+        gaPopulation = nextPopulation
+
+        if !gaBestEnergy.isFinite, let best = scored.first {
+            gaBestEnergy = best.energy
+            gaBestTheta = best.theta
+        }
+
+        let (wL, wC) = softmax(gaBestTheta)
+        return fusedEstimate(wL: wL, wC: wC, lidar: lidar, camera: camera)
+    }
+
+    private func gaTournamentPick(_ scored: [GAChromosome]) -> (Double, Double) {
+        guard !scored.isEmpty else { return (0.0, 0.0) }
+        let poolSize = max(2, scored.count / 2)
+        let i1 = Int.random(in: 0..<poolSize)
+        let i2 = Int.random(in: 0..<poolSize)
+        return scored[i1].energy <= scored[i2].energy ? scored[i1].theta : scored[i2].theta
+    }
+
+    private func gaBlendCrossover(_ a: (Double, Double), _ b: (Double, Double)) -> (Double, Double) {
+        let alpha = Double.random(in: 0...1)
+        return (
+            alpha * a.0 + (1 - alpha) * b.0,
+            alpha * a.1 + (1 - alpha) * b.1
+        )
+    }
+
     // MARK: – Shared helpers
 
     private func fusedEstimate(wL: Double, wC: Double,
@@ -558,10 +787,14 @@ final class FogFusionEngine: ObservableObject {
         return normalized
     }
 
-    private func weightedTheta(asa: Double, pso: Double, gd: Double, aStar: Double) -> (Double, Double) {
+    private func weightedTheta(asa: Double,
+                               pso: Double,
+                               gd: Double,
+                               aStar: Double,
+                               ga: Double) -> (Double, Double) {
         (
-            asa * asaTheta.0 + pso * psoGlobalBest.0 + gd * gdTheta.0 + aStar * aStarTheta.0,
-            asa * asaTheta.1 + pso * psoGlobalBest.1 + gd * gdTheta.1 + aStar * aStarTheta.1
+            asa * asaTheta.0 + pso * psoGlobalBest.0 + gd * gdTheta.0 + aStar * aStarTheta.0 + ga * gaBestTheta.0,
+            asa * asaTheta.1 + pso * psoGlobalBest.1 + gd * gdTheta.1 + aStar * aStarTheta.1 + ga * gaBestTheta.1
         )
     }
 

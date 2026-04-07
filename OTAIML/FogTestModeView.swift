@@ -37,6 +37,9 @@ final class FogTestModeViewModel: ObservableObject {
     @Published var simulatedLidarVisibility: Double = 22.0 {
         didSet { recomputeFusion() }
     }
+    @Published var simulatedLidarEnabled: Bool = true {
+        didSet { recomputeFusion() }
+    }
 
     @Published var loadedImage: UIImage?
     @Published var assessment: FogImageAssessment?
@@ -51,8 +54,8 @@ final class FogTestModeViewModel: ObservableObject {
     @Published var psoContrib: Double = 0
     @Published var gdContrib: Double = 0
     @Published var aStarContrib: Double = 0
+    @Published var gaContrib: Double = 0
     @Published var dominantAlgo: String = "Ensemble"
-    @Published var fusedSeverityLabel: String = "Unavailable"
     @Published var currentImageName: String = "Unlabeled"
     @Published var lastFusionLatencyMs: Double = 0
     @Published var lastClassificationLatencyMs: Double = 0
@@ -154,8 +157,8 @@ final class FogTestModeViewModel: ObservableObject {
                 imageName: currentImageName,
                 selectedAlgorithm: selectedAlgorithm.rawValue,
                 cameraClass: assessment.severityLabel,
-                fusedClass: fusedSeverityLabel,
-                simulatedLidarMetres: simulatedLidarVisibility,
+                fusedClass: fusedDisplayLabel,
+                simulatedLidarMetres: simulatedLidarEnabled ? simulatedLidarVisibility : -1,
                 fusedVisibility: fusedVisibility,
                 fusionLatencyMs: fusionLatencyMs,
                 classificationLatencyMs: lastClassificationLatencyMs
@@ -164,7 +167,10 @@ final class FogTestModeViewModel: ObservableObject {
     }
 
     private func recomputeFusion() -> Double {
-        let lidarReading = SensorReading(visibility: simulatedLidarVisibility, score: 1.00)
+        let lidarReading = SensorReading(
+            visibility: simulatedLidarEnabled ? simulatedLidarVisibility : -1,
+            score: simulatedLidarEnabled ? 1.00 : 0.0
+        )
 
         let cameraVisibility = assessment?.visibilityMetres ?? -1
         let cameraConfidence = assessment.map { max(0.30, min(0.80, $0.confidence)) } ?? 0.0
@@ -184,13 +190,13 @@ final class FogTestModeViewModel: ObservableObject {
 
         fusedVisibility = engine.fusedVisibility
         fusedFogLevel = engine.fusedFogLevel
-        fusedSeverityLabel = severityLabel(for: fusedFogLevel)
         wLidar = engine.wLidar
         wCamera = engine.wCamera
         asaContrib = engine.asaContrib
         psoContrib = engine.psoContrib
         gdContrib = engine.gdContrib
         aStarContrib = engine.aStarContrib
+        gaContrib = engine.gaContrib
         dominantAlgo = engine.dominantAlgo
         return fusionMs
     }
@@ -211,6 +217,15 @@ final class FogTestModeViewModel: ObservableObject {
         case .unavailable:
             return "Unavailable"
         }
+    }
+
+    var fusedDisplayFogLevel: FogLevel {
+        guard fusedVisibility >= 0 else { return .unavailable }
+        return FogLevel.from(visibility: Float(fusedVisibility))
+    }
+
+    var fusedDisplayLabel: String {
+        severityLabel(for: fusedDisplayFogLevel)
     }
 }
 
@@ -238,15 +253,23 @@ struct FogTestModeView: View {
                 }
                 .pickerStyle(.menu)
 
+                Toggle("Use Simulated LiDAR", isOn: $model.simulatedLidarEnabled)
+                    .font(.caption.bold())
+                    .tint(.indigo)
+
                 Slider(value: $model.simulatedLidarVisibility, in: 1...100, step: 1)
                     .tint(.indigo)
+                    .disabled(!model.simulatedLidarEnabled)
+                    .opacity(model.simulatedLidarEnabled ? 1.0 : 0.45)
 
                 HStack {
                     Text("Simulated LiDAR")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(String(format: "%.0f m", model.simulatedLidarVisibility))
+                    Text(model.simulatedLidarEnabled
+                         ? String(format: "%.0f m", model.simulatedLidarVisibility)
+                         : "Off")
                         .font(.caption.bold())
                         .foregroundStyle(.indigo)
                 }
@@ -296,21 +319,22 @@ struct FogTestModeView: View {
             if let assessment = model.assessment {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Label(assessment.severityLabel, systemImage: assessment.fogLevel.sfSymbol)
+                        Label(model.fusedDisplayLabel, systemImage: model.fusedDisplayFogLevel.sfSymbol)
                             .font(.subheadline.bold())
-                            .foregroundStyle(assessment.fogLevel.color)
+                            .foregroundStyle(model.fusedDisplayFogLevel.color)
                         Spacer()
-                        Text(String(format: "%.0f m", assessment.visibilityMetres))
+                        Text(String(format: "%.0f m", model.fusedVisibility))
                             .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(assessment.fogLevel.color)
+                            .foregroundStyle(model.fusedDisplayFogLevel.color)
                     }
 
+                    MetricLine(label: "Camera Class", value: assessment.severityLabel)
                     MetricLine(label: "Clarity Score", value: String(format: "%.2f", assessment.clarityScore))
                     MetricLine(label: "Classifier Confidence", value: String(format: "%.0f%%", assessment.confidence * 100))
                     MetricLine(label: "Near Lens Haze", value: String(format: "%.0f%%", assessment.nearLensHaze * 100))
                 }
                 .padding(12)
-                .background(assessment.fogLevel.color.opacity(0.10))
+                .background(model.fusedDisplayFogLevel.color.opacity(0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
 
@@ -343,11 +367,13 @@ struct FogTestModeView: View {
 
                 MetricLine(label: "Image", value: model.currentImageName)
                 MetricLine(label: "Logged Runs", value: "\(model.runLog.count)")
-                MetricLine(label: "Current Fused Class", value: model.fusedSeverityLabel)
+                MetricLine(label: "Current Fused Class", value: model.fusedDisplayLabel)
                 MetricLine(label: "Current Fused Visibility",
                            value: String(format: "%.1f m", model.fusedVisibility))
                 MetricLine(label: "Current Sim LiDAR",
-                           value: String(format: "%.1f m", model.simulatedLidarVisibility))
+                                                     value: model.simulatedLidarEnabled
+                                                         ? String(format: "%.1f m", model.simulatedLidarVisibility)
+                                                         : "Off")
 
                 if let latest = model.runLog.last {
                     Divider().padding(.vertical, 2)
@@ -355,7 +381,9 @@ struct FogTestModeView: View {
                     MetricLine(label: "Latest Camera Class", value: latest.cameraClass)
                     MetricLine(label: "Latest Fused Class", value: latest.fusedClass)
                     MetricLine(label: "Latest Sim LiDAR",
-                               value: String(format: "%.1f m", latest.simulatedLidarMetres))
+                                                             value: latest.simulatedLidarMetres >= 0
+                                                                 ? String(format: "%.1f m", latest.simulatedLidarMetres)
+                                                                 : "Off")
                     MetricLine(label: "Latest Fused Visibility",
                                value: String(format: "%.1f m", latest.fusedVisibility))
                     MetricLine(label: "Latest Total Latency",

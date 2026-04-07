@@ -107,7 +107,7 @@ class LiDARManager: NSObject, ObservableObject {
     @Published var asaContrib:   Double = 1.0 / 3.0
     @Published var psoContrib:   Double = 1.0 / 3.0
     @Published var gdContrib:    Double = 1.0 / 3.0
-    @Published var aStarContrib: Double = 0.0
+    @Published var gaContrib:    Double = 0.0
     @Published var dominantAlgo: String = "Ensemble"
 
     // MARK: Sub-managers
@@ -222,7 +222,7 @@ class LiDARManager: NSObject, ObservableObject {
             score:      cameraWeight
         )
 
-        let fused = fusionEngine.update(lidar: lidarReading, camera: cameraReading)
+        let fused = fusionEngine.updateLiveMonitor(lidar: lidarReading, camera: cameraReading)
 
         var adjustedFused = fused
         if cameraVisibility >= 0 {
@@ -240,7 +240,7 @@ class LiDARManager: NSObject, ObservableObject {
         asaContrib      = fusionEngine.asaContrib
         psoContrib      = fusionEngine.psoContrib
         gdContrib       = fusionEngine.gdContrib
-        aStarContrib    = fusionEngine.aStarContrib
+        gaContrib       = fusionEngine.gaContrib
         dominantAlgo    = fusionEngine.dominantAlgo
     }
 }

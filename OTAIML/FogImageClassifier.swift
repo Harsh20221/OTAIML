@@ -147,7 +147,9 @@ enum FogImageClassifier {
         if severeNearLensHaze {
             clarity = min(clarity, 0.14)
         } else if moderateNearLensHaze {
-            clarity = min(clarity, 0.28)
+            // Keep moderate haze in a middle band so camera-only mode can
+            // surface "Moderately Foggy" instead of collapsing to dense.
+            clarity = min(clarity, 0.36)
         }
 
         let hazeSignal: Double = {
@@ -173,9 +175,10 @@ enum FogImageClassifier {
         switch score {
         case 0.86...: return 100.0
         case 0.70..<0.86: return 22.0
+        // Expanded moderate bands to improve camera-only separation.
         case 0.52..<0.70: return 14.0
-        case 0.34..<0.52: return 8.0
-        case 0.22..<0.34: return 3.5
+        case 0.22..<0.52: return 8.0
+        case 0.12..<0.22: return 3.5
         default: return 1.0
         }
     }
@@ -194,7 +197,7 @@ enum FogImageClassifier {
     }
 
     private static func confidence(for score: Double) -> Double {
-        let boundaries: [Double] = [0.84, 0.62, 0.42, 0.24]
+        let boundaries: [Double] = [0.86, 0.70, 0.52, 0.22, 0.12]
         let nearest = boundaries.map { abs(score - $0) }.min() ?? 0.0
         let normalized = min(1.0, max(0.0, nearest / 0.20))
         return 0.45 + 0.55 * normalized
